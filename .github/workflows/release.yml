@@ -1,0 +1,70 @@
+name: HOKAVH Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Phiên bản phát hành (ví dụ: v1.0.0)'
+        required: false
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build & Publish Windows Installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Overlay DLL
+        working-directory: packages/overlay-dll
+        run: |
+          cargo build --release --locked
+          Copy-Item "target/release/hokavh_overlay.dll" "../../resources/overlay/hokavh_overlay.dll" -Force
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: '12.10.1'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Install dependencies & Electron binary
+        working-directory: apps/desktop
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          node node_modules/electron/install.js
+
+      - name: Run typecheck & lint
+        working-directory: apps/desktop
+        run: |
+          pnpm typecheck
+          pnpm lint
+
+      - name: Build Windows installer & portable exe
+        working-directory: apps/desktop
+        run: pnpm package:win
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          name: HOKAVH ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            apps/desktop/release/HOKAVH-Setup-*.exe
+            apps/desktop/release/HOKAVH-Portable-*.exe

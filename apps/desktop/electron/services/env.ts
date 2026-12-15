@@ -57,7 +57,7 @@ export function getEnvConfig(): EnvConfig {
     googleClientSecret: process.env.GOOGLE_OAUTH_CLIENT_SECRET?.trim() ?? '',
     geminiApiKey: process.env.GEMINI_API_KEY?.trim() ?? '',
     openaiApiKey: process.env.OPENAI_API_KEY?.trim() ?? '',
-    updateRepo: process.env.HOKAVH_UPDATE_REPO?.trim() ?? '',
+    updateRepo: process.env.HOKAVH_UPDATE_REPO?.trim() || 'Hkhiem-GB/HOKAVH',
     loadedEnvPath: cachedEnvPath,
   };
 }

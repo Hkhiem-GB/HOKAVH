@@ -2,6 +2,7 @@ node_modules
 out
 dist
 dist-ssr
+release
 .env
 .env.local
 .env.*.local
