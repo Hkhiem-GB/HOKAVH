@@ -1,0 +1,1531 @@
+import { app } from 'electron';
+import { existsSync } from 'node:fs';
+import { copyFile, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
+import { scanAntiCheat } from './anti-cheat';
+import { createGameBackup } from './game-backup';
+import { parseCsvRows, parseDelimitedRows } from './game-extraction';
+import { parseUnityAssetsFile, patchUnityAssetsBuffer } from './unity-assets';
+import type { MonoFieldEdit } from './unity-assets';
+import { patchZipEntries, readZipMatchedEntries } from './zip-archive';
+
+export type PackEntryInput = {
+  id: string;
+  file: string;
+  context: string;
+  source: string;
+  target: string;
+};
+
+export type BuildPackageInput = {
+  projectId: string;
+  projectName: string;
+  gameName: string;
+  gamePath: string;
+  engine: string;
+  platform: string;
+  version: string;
+  releaseNotes: string;
+  preferSafeMod: boolean;
+  showCreditsBanner?: boolean;
+  appendTitleCredit?: boolean;
+  creditsText?: string;
+  useDirectXOverlay?: boolean;
+  overlayProxyName?: 'version.dll' | 'dxgi.dll';
+  overlaySplashSeconds?: number;
+  projectsDir: string;
+  fontName: string;
+  fontFilePath?: string;
+  entries: PackEntryInput[];
+};
+
+export type OverlayDllStatus = {
+  available: boolean;
+  dllPath: string | null;
+  expectedPath: string;
+};
+
+export type BuiltPackageResult = {
+  packageId: string;
+  packageName: string;
+  packageDir: string;
+  filesWritten: string[];
+  translatedCount: number;
+  builtAt: string;
+  containsProxyDll?: boolean;
+};
+
+export type InstallPackageResult = {
+  installedFiles: string[];
+  backupFolderPath?: string;
+  message: string;
+};
+
+export type PackageManifest = {
+  packageId: string;
+  packageName: string;
+  projectId: string;
+  projectName: string;
+  gameName: string;
+  engine: string;
+  platform: string;
+  version: string;
+  preferSafeMod: boolean;
+  fontFileName: string | null;
+  translatedCount: number;
+  builtAt: string;
+  releaseNotes: string;
+  files: Array<{ packageRelative: string; gameRelative: string; mode: 'add' | 'replace' }>;
+};
+
+type InstallReceipt = {
+  installedAt: string;
+  packageId: string;
+  packageName: string;
+  backupFolderPath?: string;
+  installedFiles: Array<{ gameRelative: string; mode: 'add' | 'replace' }>;
+};
+
+export function resolveProjectsRoot(projectsDir: string): string {
+  const trimmed = projectsDir.trim();
+  if (trimmed && isAbsolute(trimmed)) {
+    return trimmed;
+  }
+  if (
+    trimmed.toLowerCase().startsWith('documents\\') ||
+    trimmed.toLowerCase().startsWith('documents/')
+  ) {
+    const rest = trimmed.slice('documents/'.length);
+    return join(app.getPath('documents'), rest);
+  }
+  return join(app.getPath('documents'), 'HOKAVH', 'Projects');
+}
+
+export function getOverlayDllStatus(): OverlayDllStatus {
+  const appPath = app.getAppPath();
+  const candidates = [
+    join(appPath, '..', '..', 'resources', 'overlay', 'hokavh_overlay.dll'),
+    join(appPath, 'resources', 'overlay', 'hokavh_overlay.dll'),
+    join(process.cwd(), '..', '..', 'resources', 'overlay', 'hokavh_overlay.dll'),
+    join(process.cwd(), 'resources', 'overlay', 'hokavh_overlay.dll'),
+    join(process.resourcesPath, 'overlay', 'hokavh_overlay.dll'),
+  ];
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return {
+        available: true,
+        dllPath: candidate,
+        expectedPath: candidates[0],
+      };
+    }
+  }
+
+  return {
+    available: false,
+    dllPath: null,
+    expectedPath: candidates[0],
+  };
+}
+
+function appendCreditIfTitleEntry(
+  entry: PackEntryInput,
+  creditText: string,
+): string {
+  const ctx = entry.context.toLowerCase();
+  const src = entry.source.trim();
+  const isTitleTarget =
+    ctx.includes('title') ||
+    ctx.includes('copyright') ||
+    ctx.includes('system') ||
+    ctx.includes('menu chính') ||
+    /^(press any key|click to start|tap to start|copyright|©)/i.test(src);
+
+  if (!isTitleTarget) return entry.target;
+  if (entry.target.includes(creditText)) return entry.target;
+  return `${entry.target} · ${creditText}`;
+}
+
+function escapeRenPyString(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r?\n/g, '\\n');
+}
+
+function escapePoString(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r?\n/g, '\\n');
+}
+
+function patchRpgEventCommands(
+  list: Array<{ code?: number; parameters?: unknown[] }> | undefined,
+  transBySource: Map<string, string>,
+): void {
+  for (const cmd of list ?? []) {
+    if ((cmd.code === 401 || cmd.code === 405) && typeof cmd.parameters?.[0] === 'string') {
+      const tr = transBySource.get(cmd.parameters[0]);
+      if (tr) cmd.parameters[0] = tr;
+    } else if (cmd.code === 102 && Array.isArray(cmd.parameters?.[0])) {
+      cmd.parameters[0] = cmd.parameters[0].map((choice) =>
+        typeof choice === 'string' && transBySource.has(choice)
+          ? (transBySource.get(choice) ?? choice)
+          : choice,
+      );
+    }
+  }
+}
+
+function serializeDelimitedRows(rows: string[][], delimiter = ','): string {
+  return rows
+    .map((row) =>
+      row
+        .map((cell) => {
+          if (delimiter === ',' && /[",\r\n]/.test(cell)) {
+            return `"${cell.replace(/"/g, '""')}"`;
+          }
+          if (delimiter === '\t' && /[\t\r\n]/.test(cell)) {
+            return `"${cell.replace(/"/g, '""')}"`;
+          }
+          return cell;
+        })
+        .join(delimiter),
+    )
+    .join('\r\n');
+}
+
+function serializeCsvRows(rows: string[][]): string {
+  return serializeDelimitedRows(rows, ',');
+}
+
+function patchPlainParagraphs(
+  rawText: string,
+  entries: PackEntryInput[],
+): { text: string; updated: boolean } {
+  const parts = rawText.split(/(\r?\n\r?\n+)/);
+  const byIdx = new Map<number, string>();
+  for (const item of entries) {
+    const match = item.context.match(/^TXT\[(\d+)\]$/);
+    if (match?.[1]) {
+      byIdx.set(Number.parseInt(match[1], 10), item.target);
+    }
+  }
+  if (byIdx.size === 0) return { text: rawText, updated: false };
+
+  let updated = false;
+  let paraIdx = 0;
+  const outParts = parts.map((segment, i) => {
+    if (i % 2 === 1) return segment; // giữ nguyên dòng trống phân cách
+    const replacement = byIdx.get(paraIdx);
+    paraIdx += 1;
+    if (replacement !== undefined && replacement.trim()) {
+      updated = true;
+      return replacement;
+    }
+    return segment;
+  });
+  return { text: outParts.join(''), updated };
+}
+
+function patchPoContent(content: string, transBySource: Map<string, string>): { text: string; updated: boolean } {
+  const unescapePo = (v: string) => v.replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+  let updated = false;
+  const blocks = content.split(/(\r?\n\r?\n+)/);
+
+  const patchedBlocks = blocks.map((block) => {
+    if (!block.trim() || /^\r?\n/.test(block)) return block;
+    const lines = block.split(/\r?\n/);
+    let mode: 'id' | 'str' | null = null;
+    let idBuf = '';
+    let msgstrLineIdx = -1;
+    let msgstrEndIdx = -1;
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i].trim();
+      if (line.startsWith('msgid ')) {
+        mode = 'id';
+        const m = line.match(/^msgid\s+"((?:\\.|[^"\\])*)"$/);
+        if (m?.[1] !== undefined) idBuf += unescapePo(m[1]);
+      } else if (line.startsWith('msgstr ')) {
+        mode = 'str';
+        msgstrLineIdx = i;
+        msgstrEndIdx = i;
+      } else if (line.startsWith('"') && mode) {
+        const m = line.match(/^"((?:\\.|[^"\\])*)"$/);
+        if (mode === 'id' && m?.[1] !== undefined) {
+          idBuf += unescapePo(m[1]);
+        } else if (mode === 'str') {
+          msgstrEndIdx = i;
+        }
+      }
+    }
+
+    const translated = transBySource.get(idBuf);
+    if (translated && msgstrLineIdx >= 0) {
+      updated = true;
+      const before = lines.slice(0, msgstrLineIdx);
+      const after = lines.slice(msgstrEndIdx + 1);
+      return [...before, `msgstr "${escapePoString(translated)}"`, ...after].join('\n');
+    }
+    return block;
+  });
+
+  return { text: patchedBlocks.join(''), updated };
+}
+
+function fitTextToSpriteCharset(text: string, charset: string): string {
+  const allowed = new Set(Array.from(charset));
+  if (Array.from(text).every((ch) => allowed.has(ch))) {
+    return text;
+  }
+  // Nếu bảng ký tự SpriteFont thiếu dấu thanh tiếng Việt (ví dụ ế, ệ), bỏ dấu toàn bộ để chữ đều đặn
+  return text
+    .replace(/[đĐ]/g, (m) => (m === 'đ' ? 'd' : 'D'))
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+async function resolveVietnameseTtfBuffer(preferredFontPath?: string): Promise<Buffer | null> {
+  const candidates = [
+    preferredFontPath?.trim() ?? '',
+    'C:\\Windows\\Fonts\\tahoma.ttf',
+    'C:\\Windows\\Fonts\\segoeui.ttf',
+    'C:\\Windows\\Fonts\\arial.ttf',
+  ].filter(Boolean);
+
+  for (const fontPath of candidates) {
+    try {
+      if (!existsSync(fontPath)) continue;
+      const st = await stat(fontPath);
+      if (!st.isFile() || st.size === 0 || st.size > 16 * 1024 * 1024) continue;
+      if (!fontPath.toLowerCase().endsWith('.ttf') && !fontPath.toLowerCase().endsWith('.otf')) {
+        continue;
+      }
+      return await readFile(fontPath);
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+function setNestedJsonValue(root: unknown, rawKeyPath: string, value: string): boolean {
+  const keyPath = rawKeyPath.includes(' @ ')
+    ? (rawKeyPath.split(' @ ').pop() ?? rawKeyPath).trim()
+    : rawKeyPath;
+  const segments: Array<string | number> = [];
+  const regex = /([^.[\]]+)|\[(\d+)\]/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(keyPath)) !== null) {
+    if (match[1] !== undefined) segments.push(match[1]);
+    else if (match[2] !== undefined) segments.push(Number.parseInt(match[2], 10));
+  }
+  if (segments.length === 0) return false;
+
+  let cursor: unknown = root;
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const seg = segments[i];
+    if (cursor && typeof cursor === 'object') {
+      cursor = (cursor as Record<string | number, unknown>)[seg as string | number];
+    } else {
+      return false;
+    }
+  }
+
+  const lastSeg = segments[segments.length - 1];
+  if (cursor && typeof cursor === 'object' && lastSeg !== undefined) {
+    (cursor as Record<string | number, unknown>)[lastSeg as string | number] = value;
+    return true;
+  }
+  return false;
+}
+
+async function copyDirFiles(srcDir: string, destDir: string): Promise<void> {
+  const entries = await readdir(srcDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const src = join(srcDir, entry.name);
+    const dest = join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      await mkdir(dest, { recursive: true });
+      await copyDirFiles(src, dest);
+    } else if (entry.isFile()) {
+      await mkdir(dirname(dest), { recursive: true });
+      await copyFile(src, dest);
+    }
+  }
+}
+
+export async function buildLocalizationPackage(
+  input: BuildPackageInput,
+): Promise<BuiltPackageResult> {
+  const translatedEntries = input.entries.filter((entry) => entry.target.trim().length > 0);
+  if (translatedEntries.length === 0) {
+    throw new Error('Chưa có câu nào được dịch để đóng gói. Hãy dịch ít nhất 1 câu trước.');
+  }
+
+  const slug =
+    input.gameName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/gi, '-')
+      .replace(/^-|-$/g, '') || 'game';
+  const packageId = `${slug}-vi-v${input.version}`;
+  const packageName = `${packageId}.hokapack`;
+  const rootDir = resolveProjectsRoot(input.projectsDir);
+  const packageDir = join(rootDir, 'packages', packageId);
+  const payloadDir = join(packageDir, 'payload');
+
+  await rm(packageDir, { recursive: true, force: true });
+  await mkdir(payloadDir, { recursive: true });
+
+  const manifestFiles: PackageManifest['files'] = [];
+  let copiedFontName: string | null = null;
+
+  if (input.fontFilePath && existsSync(input.fontFilePath)) {
+    const fStat = await stat(input.fontFilePath);
+    if (fStat.isFile()) {
+      copiedFontName = basename(input.fontFilePath);
+    }
+  }
+
+  const effectiveCreditText =
+    (input.creditsText || 'Việt hóa bởi HOKAVH').trim() || 'Việt hóa bởi HOKAVH';
+  const preparedEntries =
+    input.appendTitleCredit !== false
+      ? translatedEntries.map((entry) => ({
+          ...entry,
+          target: appendCreditIfTitleEntry(entry, effectiveCreditText),
+        }))
+      : translatedEntries;
+
+  if (input.engine === 'Ren’Py') {
+    const stringsLines = [
+      '# Tệp Việt hóa được đóng gói bởi HOKAVH',
+      'translate vietnamese strings:',
+      '',
+    ];
+
+    const seenOld = new Set<string>();
+    for (const entry of preparedEntries) {
+      if (seenOld.has(entry.source)) continue;
+      seenOld.add(entry.source);
+      stringsLines.push(`    old "${escapeRenPyString(entry.source)}"`);
+      stringsLines.push(`    new "${escapeRenPyString(entry.target)}"`);
+      stringsLines.push('');
+    }
+
+    const stringsRel = 'game/tl/vietnamese/hokavh_strings.rpy';
+    const stringsDest = join(payloadDir, stringsRel);
+    await mkdir(dirname(stringsDest), { recursive: true });
+    await writeFile(stringsDest, stringsLines.join('\n'), 'utf8');
+    manifestFiles.push({
+      packageRelative: stringsRel,
+      gameRelative: stringsRel,
+      mode: 'add',
+    });
+
+    const initLines = [
+      '# Tự động kích hoạt ngôn ngữ Tiếng Việt do HOKAVH cài đặt',
+      'init 999 python:',
+      '    config.language = "vietnamese"',
+    ];
+
+    if (copiedFontName) {
+      const fontRel = `game/tl/vietnamese/fonts/${copiedFontName}`;
+      const fontDest = join(payloadDir, fontRel);
+      await mkdir(dirname(fontDest), { recursive: true });
+      await copyFile(input.fontFilePath!, fontDest);
+      manifestFiles.push({
+        packageRelative: fontRel,
+        gameRelative: fontRel,
+        mode: 'add',
+      });
+      initLines.push(`    style.default.font = "tl/vietnamese/fonts/${copiedFontName}"`);
+    }
+
+    const creditText = escapeRenPyString(
+      (input.creditsText || 'Việt hóa bởi HOKAVH').trim() || 'Việt hóa bởi HOKAVH',
+    );
+
+    if (input.showCreditsBanner !== false) {
+      initLines.push('    _hokavh_splash_active = True');
+      initLines.push('    def _hokavh_hide_splash():');
+      initLines.push('        global _hokavh_splash_active');
+      initLines.push('        _hokavh_splash_active = False');
+      initLines.push('        renpy.restart_interaction()');
+      initLines.push('    if "hokavh_credit_overlay" not in config.overlay_screens:');
+      initLines.push('        config.overlay_screens.append("hokavh_credit_overlay")');
+      initLines.push('');
+      initLines.push('screen hokavh_credit_overlay():');
+      initLines.push('    zorder 990');
+      initLines.push('    if _hokavh_splash_active:');
+      initLines.push('        frame:');
+      initLines.push('            xalign 0.5');
+      initLines.push('            yalign 0.05');
+      initLines.push('            padding (18, 9)');
+      initLines.push('            background "#111318CC"');
+      initLines.push(`            text "${creditText}" size 18 color "#F3F4F6"${copiedFontName ? ` font "tl/vietnamese/fonts/${copiedFontName}"` : ''}`);
+      initLines.push('        timer 3.5 action Function(_hokavh_hide_splash)');
+      initLines.push('    elif main_menu:');
+      initLines.push('        frame:');
+      initLines.push('            xalign 0.985');
+      initLines.push('            yalign 0.985');
+      initLines.push('            padding (12, 6)');
+      initLines.push('            background "#111318AA"');
+      initLines.push(`            text "${creditText}" size 14 color "#E5E7EB"${copiedFontName ? ` font "tl/vietnamese/fonts/${copiedFontName}"` : ''}`);
+    }
+
+    const initRel = 'game/tl/vietnamese/hokavh_init.rpy';
+    const initDest = join(payloadDir, initRel);
+    await writeFile(initDest, initLines.join('\n') + '\n', 'utf8');
+    manifestFiles.push({
+      packageRelative: initRel,
+      gameRelative: initRel,
+      mode: 'add',
+    });
+
+    // Chèn nút chọn "Tiếng Việt" vào menu Ngôn ngữ của Ren'Py (game/screens.rpy) nếu có
+    const screensRel = 'game/screens.rpy';
+    const screensSrc = join(input.gamePath, screensRel);
+    if (existsSync(screensSrc)) {
+      try {
+        const screensRaw = await readFile(screensSrc, 'utf8');
+        if (
+          screensRaw.includes('action Language(') &&
+          !screensRaw.includes('Language("vietnamese")') &&
+          !screensRaw.includes("Language('vietnamese')")
+        ) {
+          const patchedScreens = screensRaw.replace(
+            /^([ \t]*)textbutton\b[^\r\n]*action\s+Language\(/m,
+            (line, indent: string) =>
+              `${indent}textbutton _("Tiếng Việt") action Language("vietnamese")\n${line}`,
+          );
+          if (patchedScreens !== screensRaw) {
+            const screensDest = join(payloadDir, screensRel);
+            await mkdir(dirname(screensDest), { recursive: true });
+            await writeFile(screensDest, patchedScreens, 'utf8');
+            manifestFiles.push({
+              packageRelative: screensRel,
+              gameRelative: screensRel,
+              mode: 'replace',
+            });
+          }
+        }
+      } catch {
+        // Bỏ qua nếu screens.rpy không đọc được
+      }
+    }
+  } else if (input.engine === 'RPG Maker') {
+    const byFile = new Map<string, PackEntryInput[]>();
+    for (const entry of preparedEntries) {
+      const list = byFile.get(entry.file) ?? [];
+      list.push(entry);
+      byFile.set(entry.file, list);
+    }
+
+    for (const [relFile, fileEntries] of byFile.entries()) {
+      const srcJsonPath = join(input.gamePath, relFile);
+      if (!existsSync(srcJsonPath)) continue;
+
+      const parsed = JSON.parse(await readFile(srcJsonPath, 'utf8')) as unknown;
+      const transBySource = new Map(fileEntries.map((e) => [e.source, e.target]));
+      const lower = relFile.toLowerCase();
+
+      if (lower.endsWith('system.json') && parsed && typeof parsed === 'object') {
+        const sys = parsed as {
+          gameTitle?: string;
+          currencyUnit?: string;
+          armorTypes?: Array<string | null>;
+          elements?: Array<string | null>;
+          equipTypes?: Array<string | null>;
+          skillTypes?: Array<string | null>;
+          weaponTypes?: Array<string | null>;
+          terms?: {
+            basic?: Array<string | null>;
+            commands?: Array<string | null>;
+            params?: Array<string | null>;
+            messages?: Record<string, string | null>;
+          };
+        };
+        if (sys.gameTitle && transBySource.has(sys.gameTitle)) {
+          sys.gameTitle = transBySource.get(sys.gameTitle);
+        }
+        if (sys.currencyUnit && transBySource.has(sys.currencyUnit)) {
+          sys.currencyUnit = transBySource.get(sys.currencyUnit);
+        }
+        const mapStrArr = (arr?: Array<string | null>) =>
+          Array.isArray(arr)
+            ? arr.map((item) => (item && transBySource.has(item) ? (transBySource.get(item) ?? item) : item))
+            : arr;
+
+        sys.armorTypes = mapStrArr(sys.armorTypes);
+        sys.elements = mapStrArr(sys.elements);
+        sys.equipTypes = mapStrArr(sys.equipTypes);
+        sys.skillTypes = mapStrArr(sys.skillTypes);
+        sys.weaponTypes = mapStrArr(sys.weaponTypes);
+        if (sys.terms) {
+          sys.terms.basic = mapStrArr(sys.terms.basic);
+          sys.terms.commands = mapStrArr(sys.terms.commands);
+          sys.terms.params = mapStrArr(sys.terms.params);
+          if (sys.terms.messages && typeof sys.terms.messages === 'object') {
+            for (const [k, v] of Object.entries(sys.terms.messages)) {
+              if (v && transBySource.has(v)) {
+                sys.terms.messages[k] = transBySource.get(v) ?? v;
+              }
+            }
+          }
+        }
+      } else if (/commonevents\.json$/i.test(lower) && Array.isArray(parsed)) {
+        for (const ev of parsed) {
+          if (!ev || typeof ev !== 'object') continue;
+          const commonEv = ev as { list?: Array<{ code?: number; parameters?: unknown[] }> };
+          patchRpgEventCommands(commonEv.list, transBySource);
+        }
+      } else if (/troops\.json$/i.test(lower) && Array.isArray(parsed)) {
+        for (const troop of parsed) {
+          if (!troop || typeof troop !== 'object') continue;
+          const tr = troop as {
+            pages?: Array<{ list?: Array<{ code?: number; parameters?: unknown[] }> }>;
+          };
+          for (const page of tr.pages ?? []) {
+            patchRpgEventCommands(page.list, transBySource);
+          }
+        }
+      } else if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (!item || typeof item !== 'object') continue;
+          const obj = item as {
+            name?: string;
+            description?: string;
+            nickname?: string;
+            profile?: string;
+            message1?: string;
+            message2?: string;
+            message3?: string;
+            message4?: string;
+          };
+          for (const field of [
+            'name',
+            'description',
+            'nickname',
+            'profile',
+            'message1',
+            'message2',
+            'message3',
+            'message4',
+          ] as const) {
+            const val = obj[field];
+            if (val && transBySource.has(val)) {
+              obj[field] = transBySource.get(val);
+            }
+          }
+        }
+      } else if (/map\d+\.json$/i.test(lower) && parsed && typeof parsed === 'object') {
+        const mapObj = parsed as {
+          displayName?: string;
+          events?: Array<{
+            pages?: Array<{
+              list?: Array<{ code?: number; parameters?: unknown[] }>;
+            }>;
+          } | null>;
+        };
+        if (mapObj.displayName && transBySource.has(mapObj.displayName)) {
+          mapObj.displayName = transBySource.get(mapObj.displayName);
+        }
+        for (const ev of mapObj.events ?? []) {
+          if (!ev) continue;
+          for (const page of ev.pages ?? []) {
+            patchRpgEventCommands(page.list, transBySource);
+          }
+        }
+      }
+
+      const destJson = join(payloadDir, relFile);
+      await mkdir(dirname(destJson), { recursive: true });
+      await writeFile(destJson, JSON.stringify(parsed), 'utf8');
+      manifestFiles.push({
+        packageRelative: relFile,
+        gameRelative: relFile,
+        mode: 'replace',
+      });
+    }
+
+    if (copiedFontName) {
+      const fontRel = existsSync(join(input.gamePath, 'www'))
+        ? `www/fonts/${copiedFontName}`
+        : `fonts/${copiedFontName}`;
+      const fontDest = join(payloadDir, fontRel);
+      await mkdir(dirname(fontDest), { recursive: true });
+      await copyFile(input.fontFilePath!, fontDest);
+      manifestFiles.push({
+        packageRelative: fontRel,
+        gameRelative: fontRel,
+        mode: 'add',
+      });
+    }
+
+    if (input.showCreditsBanner !== false) {
+      const jsPrefix = existsSync(join(input.gamePath, 'www', 'js')) ? 'www/js' : 'js';
+      const pluginsJsRel = `${jsPrefix}/plugins.js`;
+      const pluginsJsSrc = join(input.gamePath, pluginsJsRel);
+
+      if (existsSync(pluginsJsSrc)) {
+        const creditTextSafe = JSON.stringify(
+          (input.creditsText || 'Việt hóa bởi HOKAVH').trim() || 'Việt hóa bởi HOKAVH',
+        );
+        const pluginCode = [
+          '/*: @plugindesc HOKAVH - Hien thi thong tin Viet hoa o man hinh khoi dong va man hinh chinh */',
+          '(function() {',
+          `  var CREDIT_TEXT = ${creditTextSafe};`,
+          '  var splashShown = false;',
+          '  function createBadge(id, bottomRight) {',
+          '    var old = document.getElementById(id);',
+          '    if (old && old.parentNode) old.parentNode.removeChild(old);',
+          '    var el = document.createElement("div");',
+          '    el.id = id;',
+          '    el.textContent = CREDIT_TEXT;',
+          '    el.style.position = "fixed";',
+          '    el.style.zIndex = "9999";',
+          '    el.style.pointerEvents = "none";',
+          '    el.style.fontFamily = "\\"Segoe UI\\", Tahoma, sans-serif";',
+          '    el.style.color = "#f3f4f6";',
+          '    el.style.background = "rgba(17, 19, 24, 0.78)";',
+          '    el.style.border = "1px solid rgba(229, 72, 77, 0.45)";',
+          '    el.style.borderRadius = "8px";',
+          '    if (bottomRight) {',
+          '      el.style.right = "16px";',
+          '      el.style.bottom = "14px";',
+          '      el.style.padding = "6px 12px";',
+          '      el.style.fontSize = "13px";',
+          '    } else {',
+          '      el.style.left = "50%";',
+          '      el.style.top = "24px";',
+          '      el.style.transform = "translateX(-50%)";',
+          '      el.style.padding = "9px 18px";',
+          '      el.style.fontSize = "16px";',
+          '      el.style.fontWeight = "600";',
+          '    }',
+          '    document.body.appendChild(el);',
+          '    return el;',
+          '  }',
+          '  var _bootStart = Scene_Boot.prototype.start;',
+          '  Scene_Boot.prototype.start = function() {',
+          '    _bootStart.call(this);',
+          '    if (!splashShown) {',
+          '      splashShown = true;',
+          '      var splashEl = createBadge("hokavh-splash-credit", false);',
+          '      setTimeout(function() {',
+          '        if (splashEl && splashEl.parentNode) splashEl.parentNode.removeChild(splashEl);',
+          '      }, 3500);',
+          '    }',
+          '  };',
+          '  var _titleStart = Scene_Title.prototype.start;',
+          '  Scene_Title.prototype.start = function() {',
+          '    _titleStart.call(this);',
+          '    createBadge("hokavh-title-credit", true);',
+          '  };',
+          '  var _titleTerm = Scene_Title.prototype.terminate;',
+          '  Scene_Title.prototype.terminate = function() {',
+          '    var el = document.getElementById("hokavh-title-credit");',
+          '    if (el && el.parentNode) el.parentNode.removeChild(el);',
+          '    _titleTerm.call(this);',
+          '  };',
+          '})();',
+        ].join('\n');
+
+        const pluginRel = `${jsPrefix}/plugins/HOKAVH_Credits.js`;
+        const pluginDest = join(payloadDir, pluginRel);
+        await mkdir(dirname(pluginDest), { recursive: true });
+        await writeFile(pluginDest, pluginCode, 'utf8');
+        manifestFiles.push({
+          packageRelative: pluginRel,
+          gameRelative: pluginRel,
+          mode: 'add',
+        });
+
+        try {
+          const pluginsRaw = await readFile(pluginsJsSrc, 'utf8');
+          const arrMatch = pluginsRaw.match(/\$plugins\s*=\s*(\[[\s\S]*\])\s*;?/);
+          if (arrMatch?.[1]) {
+            const list = JSON.parse(arrMatch[1]) as Array<{
+              name: string;
+              status: boolean;
+              description: string;
+              parameters: Record<string, string>;
+            }>;
+            if (!list.some((p) => p.name === 'HOKAVH_Credits')) {
+              list.push({
+                name: 'HOKAVH_Credits',
+                status: true,
+                description: 'Hien thi thong tin Viet hoa boi HOKAVH',
+                parameters: {},
+              });
+              const updatedPluginsJs = `// Generated by RPG Maker / Updated by HOKAVH.\nvar $plugins =\n${JSON.stringify(list, null, 2)};\n`;
+              const pluginsDest = join(payloadDir, pluginsJsRel);
+              await mkdir(dirname(pluginsDest), { recursive: true });
+              await writeFile(pluginsDest, updatedPluginsJs, 'utf8');
+              manifestFiles.push({
+                packageRelative: pluginsJsRel,
+                gameRelative: pluginsJsRel,
+                mode: 'replace',
+              });
+            }
+          }
+        } catch {
+          // Bỏ qua nếu plugins.js có định dạng không chuẩn
+        }
+      }
+    }
+  } else {
+    // Generic JSON / PO / CSV / Unity .assets / ZIP (.nw/.love) export
+    const byFile = new Map<string, PackEntryInput[]>();
+    const unityAssetGroups = new Map<string, Map<string, PackEntryInput[]>>();
+    const zipGroups = new Map<string, Map<string, PackEntryInput[]>>();
+
+    for (const entry of preparedEntries) {
+      const sepIdx = entry.file.indexOf('::');
+      if (sepIdx > 0) {
+        const archiveOrAssetRel = entry.file.slice(0, sepIdx);
+        const innerName = entry.file.slice(sepIdx + 2);
+        const lowerPrefix = archiveOrAssetRel.toLowerCase();
+
+        if (
+          (lowerPrefix.endsWith('.nw') ||
+            lowerPrefix.endsWith('.love') ||
+            lowerPrefix.endsWith('.zip')) &&
+          existsSync(join(input.gamePath, archiveOrAssetRel))
+        ) {
+          const innerMap = zipGroups.get(archiveOrAssetRel) ?? new Map<string, PackEntryInput[]>();
+          const list = innerMap.get(innerName) ?? [];
+          list.push(entry);
+          innerMap.set(innerName, list);
+          zipGroups.set(archiveOrAssetRel, innerMap);
+        } else {
+          const assetMap =
+            unityAssetGroups.get(archiveOrAssetRel) ?? new Map<string, PackEntryInput[]>();
+          const list = assetMap.get(innerName) ?? [];
+          list.push(entry);
+          assetMap.set(innerName, list);
+          unityAssetGroups.set(archiveOrAssetRel, assetMap);
+        }
+      } else {
+        const list = byFile.get(entry.file) ?? [];
+        list.push(entry);
+        byFile.set(entry.file, list);
+      }
+    }
+
+    for (const [assetRel, textAssetMap] of unityAssetGroups.entries()) {
+      const srcAssetPath = join(input.gamePath, assetRel);
+      if (!existsSync(srcAssetPath)) continue;
+
+      try {
+        const sourceBuf = await readFile(srcAssetPath);
+        const parsedAsset = parseUnityAssetsFile(sourceBuf);
+        if (!parsedAsset) continue;
+
+        const replacements = new Map<string, string>();
+        const monoFieldEdits = new Map<string, MonoFieldEdit[]>();
+
+        const monoEntries = textAssetMap.get('mono') ?? [];
+        for (const item of monoEntries) {
+          const match = item.context.match(/MB\[([^,\]]+),(\d+),(\d+)\]/);
+          if (!match?.[1] || !match[2] || !match[3]) continue;
+          const pathId = match[1];
+          const relOffset = Number.parseInt(match[2], 10);
+          const oldLen = Number.parseInt(match[3], 10);
+          const list = monoFieldEdits.get(pathId) ?? [];
+          list.push({ relOffset, oldLen, newText: item.target });
+          monoFieldEdits.set(pathId, list);
+        }
+
+        const poGroupEntries = textAssetMap.get('po-group') ?? [];
+        const poGroupTransMap =
+          poGroupEntries.length > 0
+            ? new Map(poGroupEntries.map((e) => [e.source, e.target]))
+            : null;
+
+        for (const ta of parsedAsset.textAssets) {
+          if (
+            poGroupTransMap &&
+            ta.scriptText.includes('msgid ') &&
+            ta.scriptText.includes('msgstr ')
+          ) {
+            const patchedPo = patchPoContent(ta.scriptText, poGroupTransMap);
+            if (patchedPo.updated) {
+              replacements.set(ta.pathId, patchedPo.text);
+              continue;
+            }
+          }
+
+          // Hỗ trợ txt:<baseName> áp dụng cho cả bản gốc lẫn các biến thể ngôn ngữ (.french, .german...)
+          const baseNameNoLang = ta.name.replace(
+            /\.(french|german|spanish|italian|russian|polish|portuguese|brazilian|japanese|koreana|korean|schinese|tchinese|danish|finnish|swedish|norwegian|turkish|latam|dutch|czech|hungarian)$/i,
+            '',
+          );
+          const txtEntries =
+            textAssetMap.get(`txt:${ta.name}`) ?? textAssetMap.get(`txt:${baseNameNoLang}`);
+          if (txtEntries && txtEntries.length > 0) {
+            const patchedTxt = patchPlainParagraphs(ta.scriptText, txtEntries);
+            if (patchedTxt.updated) {
+              replacements.set(ta.pathId, patchedTxt.text);
+              continue;
+            }
+          }
+
+          const itemEntries =
+            textAssetMap.get(ta.name) ?? textAssetMap.get(ta.pathId);
+          if (!itemEntries || itemEntries.length === 0) continue;
+
+          const trimmed = ta.scriptText.trim();
+          if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+            try {
+              const jsonObj = JSON.parse(trimmed) as unknown;
+              let updatedJson = false;
+              for (const item of itemEntries) {
+                if (setNestedJsonValue(jsonObj, item.context, item.target)) {
+                  updatedJson = true;
+                }
+              }
+              if (updatedJson) {
+                replacements.set(ta.pathId, JSON.stringify(jsonObj));
+                continue;
+              }
+            } catch {
+              // Thử PO / CSV bên dưới
+            }
+          }
+
+          if (ta.scriptText.includes('msgid ') && ta.scriptText.includes('msgstr ')) {
+            const transMap = new Map(itemEntries.map((e) => [e.source, e.target]));
+            const patchedPo = patchPoContent(ta.scriptText, transMap);
+            if (patchedPo.updated) {
+              replacements.set(ta.pathId, patchedPo.text);
+              continue;
+            }
+          }
+
+          const rows = parseCsvRows(ta.scriptText);
+          let updatedCsv = false;
+          for (const item of itemEntries) {
+            const match = item.context.match(/^CSV\[(\d+),(\d+)\]$/);
+            if (!match?.[1] || !match[2]) continue;
+            const r = Number.parseInt(match[1], 10);
+            const c = Number.parseInt(match[2], 10);
+            if (rows[r] && c < rows[r].length) {
+              rows[r][c] = item.target;
+              updatedCsv = true;
+            }
+          }
+          if (updatedCsv) {
+            replacements.set(ta.pathId, serializeCsvRows(rows));
+          }
+        }
+
+        if (replacements.size > 0 || monoFieldEdits.size > 0) {
+          const patched = patchUnityAssetsBuffer(sourceBuf, replacements, monoFieldEdits);
+          if (patched.patchedCount > 0) {
+            const destAsset = join(payloadDir, assetRel);
+            await mkdir(dirname(destAsset), { recursive: true });
+            await writeFile(destAsset, patched.buffer);
+            manifestFiles.push({
+              packageRelative: assetRel,
+              gameRelative: assetRel,
+              mode: 'replace',
+            });
+          }
+        }
+      } catch {
+        // Bỏ qua nếu .assets không vá được
+      }
+    }
+
+    for (const [archiveRel, innerMap] of zipGroups.entries()) {
+      try {
+        const srcArchive = join(input.gamePath, archiveRel);
+        const zipFontPaths: string[] = [];
+        const origEntries = await readZipMatchedEntries(
+          srcArchive,
+          (name) => {
+            const lower = name.toLowerCase();
+            if (lower.endsWith('.ttf') || lower.endsWith('.otf')) {
+              zipFontPaths.push(name);
+              return true;
+            }
+            return innerMap.has(name) || lower === 'data.json';
+          },
+          16 * 1024 * 1024,
+        );
+        const replacements = new Map<string, Buffer>();
+
+        // Phát hiện SpriteFont giới hạn dấu (ví dụ font_languages của Construct 3)
+        let spriteFontCharset = '';
+        const dataJsonBuf = origEntries.get('data.json');
+        if (dataJsonBuf) {
+          const dataJsonText = dataJsonBuf.toString('utf8');
+          const fontIdx = dataJsonText.indexOf('"font_languages"');
+          const searchSlice =
+            fontIdx >= 0 ? dataJsonText.slice(fontIdx, fontIdx + 16000) : dataJsonText.slice(0, 64000);
+          const fontLangMatch = searchSlice.match(
+            /,\s*(?:true|false),\s*\d+,\s*\d+,\s*"([A-Za-z][^"]{15,400})"/,
+          );
+          if (fontLangMatch?.[1]) {
+            spriteFontCharset = fontLangMatch[1];
+          }
+        }
+
+        // Vá các font TTF/OTF bên trong gói để hiển thị đủ dấu tiếng Việt
+        if (zipFontPaths.length > 0) {
+          const ttfBuf = await resolveVietnameseTtfBuffer(input.fontFilePath);
+          if (ttfBuf) {
+            for (const fontInnerPath of zipFontPaths) {
+              replacements.set(fontInnerPath, ttfBuf);
+            }
+          }
+        }
+
+        for (const [innerPath, fileEntries] of innerMap.entries()) {
+          const origBuf = origEntries.get(innerPath);
+          if (!origBuf) continue;
+          const lowerInner = innerPath.toLowerCase();
+          const rawText = origBuf.toString('utf8');
+
+          if (lowerInner.endsWith('.json')) {
+            const parsed = JSON.parse(rawText) as unknown;
+            let updatedJson = false;
+            for (const item of fileEntries) {
+              let targetValue = item.target;
+              const isLangSelector =
+                item.context.includes('[CHỌN NGÔN NGỮ') ||
+                (lowerInner.endsWith('languages.json') &&
+                  /^english$/i.test(item.source.trim()));
+
+              if (isLangSelector && /^(english|tiếng anh)$/i.test(targetValue.trim())) {
+                targetValue = 'Tiếng Việt';
+              }
+              if (isLangSelector && spriteFontCharset) {
+                targetValue = fitTextToSpriteCharset(targetValue, spriteFontCharset);
+              }
+
+              if (setNestedJsonValue(parsed, item.context, targetValue)) {
+                updatedJson = true;
+              }
+            }
+            if (updatedJson) {
+              replacements.set(innerPath, Buffer.from(JSON.stringify(parsed), 'utf8'));
+            }
+          } else if (lowerInner.endsWith('.po')) {
+            const transBySource = new Map(fileEntries.map((e) => [e.source, e.target]));
+            const patchedPo = patchPoContent(rawText, transBySource);
+            if (patchedPo.updated) {
+              replacements.set(innerPath, Buffer.from(patchedPo.text, 'utf8'));
+            }
+          } else if (lowerInner.endsWith('.csv') || lowerInner.endsWith('.tsv')) {
+            const delimiter = lowerInner.endsWith('.tsv') ? '\t' : ',';
+            const prefix = lowerInner.endsWith('.tsv') ? 'TSV' : 'CSV';
+            const rows = parseDelimitedRows(rawText, delimiter);
+            let updatedTable = false;
+            for (const item of fileEntries) {
+              const match = item.context.match(new RegExp(`^${prefix}\\[(\\d+),(\\d+)\\]$`));
+              if (!match?.[1] || !match[2]) continue;
+              const r = Number.parseInt(match[1], 10);
+              const c = Number.parseInt(match[2], 10);
+              if (rows[r] && c < rows[r].length) {
+                rows[r][c] = item.target;
+                updatedTable = true;
+              }
+            }
+            if (updatedTable) {
+              replacements.set(innerPath, Buffer.from(serializeDelimitedRows(rows, delimiter), 'utf8'));
+            }
+          }
+        }
+
+        if (replacements.size > 0) {
+          const destArchive = join(payloadDir, archiveRel);
+          const patchedCount = await patchZipEntries(srcArchive, destArchive, replacements);
+          if (patchedCount > 0) {
+            manifestFiles.push({
+              packageRelative: archiveRel,
+              gameRelative: archiveRel,
+              mode: 'replace',
+            });
+          }
+        }
+      } catch {
+        // Bỏ qua nếu không vá được gói ZIP
+      }
+    }
+
+    for (const [relFile, fileEntries] of byFile.entries()) {
+      const srcPath = join(input.gamePath, relFile);
+      const lower = relFile.toLowerCase();
+      if (!existsSync(srcPath)) continue;
+
+      if (lower.endsWith('.json')) {
+        try {
+          const parsed = JSON.parse(await readFile(srcPath, 'utf8')) as unknown;
+          let updatedAny = false;
+          for (const item of fileEntries) {
+            if (setNestedJsonValue(parsed, item.context, item.target)) {
+              updatedAny = true;
+            }
+          }
+          if (updatedAny) {
+            const destJson = join(payloadDir, relFile);
+            await mkdir(dirname(destJson), { recursive: true });
+            await writeFile(destJson, JSON.stringify(parsed, null, 2), 'utf8');
+            manifestFiles.push({
+              packageRelative: relFile,
+              gameRelative: relFile,
+              mode: 'replace',
+            });
+            continue;
+          }
+        } catch {
+          // Fall through to standalone bundle
+        }
+      } else if (lower.endsWith('.csv')) {
+        try {
+          const rawCsv = await readFile(srcPath, 'utf8');
+          const hasBom = rawCsv.startsWith('\uFEFF');
+          const rows = parseCsvRows(hasBom ? rawCsv.slice(1) : rawCsv);
+          let updatedAny = false;
+
+          for (const item of fileEntries) {
+            const match = item.context.match(/^CSV\[(\d+),(\d+)\]$/);
+            if (!match?.[1] || !match[2]) continue;
+            const r = Number.parseInt(match[1], 10);
+            const c = Number.parseInt(match[2], 10);
+            if (rows[r] && c < rows[r].length) {
+              rows[r][c] = item.target;
+              updatedAny = true;
+            }
+          }
+
+          if (updatedAny) {
+            const destCsv = join(payloadDir, relFile);
+            await mkdir(dirname(destCsv), { recursive: true });
+            const outCsv = (hasBom ? '\uFEFF' : '') + serializeCsvRows(rows);
+            await writeFile(destCsv, outCsv, 'utf8');
+            manifestFiles.push({
+              packageRelative: relFile,
+              gameRelative: relFile,
+              mode: 'replace',
+            });
+            continue;
+          }
+        } catch {
+          // Fall through to standalone bundle
+        }
+      } else if (lower.endsWith('.tsv')) {
+        try {
+          const rawTsv = await readFile(srcPath, 'utf8');
+          const hasBom = rawTsv.startsWith('\uFEFF');
+          const rows = parseDelimitedRows(hasBom ? rawTsv.slice(1) : rawTsv, '\t');
+          let updatedAny = false;
+
+          for (const item of fileEntries) {
+            const match = item.context.match(/^TSV\[(\d+),(\d+)\]$/);
+            if (!match?.[1] || !match[2]) continue;
+            const r = Number.parseInt(match[1], 10);
+            const c = Number.parseInt(match[2], 10);
+            if (rows[r] && c < rows[r].length) {
+              rows[r][c] = item.target;
+              updatedAny = true;
+            }
+          }
+
+          if (updatedAny) {
+            const destTsv = join(payloadDir, relFile);
+            await mkdir(dirname(destTsv), { recursive: true });
+            const outTsv = (hasBom ? '\uFEFF' : '') + serializeDelimitedRows(rows, '\t');
+            await writeFile(destTsv, outTsv, 'utf8');
+            manifestFiles.push({
+              packageRelative: relFile,
+              gameRelative: relFile,
+              mode: 'replace',
+            });
+            continue;
+          }
+        } catch {
+          // Fall through
+        }
+      } else if (lower.endsWith('.ini') || lower.endsWith('.cfg')) {
+        try {
+          const rawIni = await readFile(srcPath, 'utf8');
+          const lines = rawIni.split(/\r?\n/);
+          let updatedAny = false;
+          for (const item of fileEntries) {
+            const match = item.context.match(/^KV\[(\d+)\]$/);
+            if (!match?.[1]) continue;
+            const idx = Number.parseInt(match[1], 10);
+            const line = lines[idx];
+            if (!line) continue;
+            const eqIdx = line.indexOf('=');
+            if (eqIdx <= 0) continue;
+            const prefix = line.slice(0, eqIdx + 1);
+            const rhs = line.slice(eqIdx + 1).trim();
+            const isQuoted = rhs.startsWith('"') && rhs.endsWith('"');
+            lines[idx] = `${prefix} ${isQuoted ? `"${item.target}"` : item.target}`;
+            updatedAny = true;
+          }
+          if (updatedAny) {
+            const destIni = join(payloadDir, relFile);
+            await mkdir(dirname(destIni), { recursive: true });
+            await writeFile(destIni, lines.join('\r\n'), 'utf8');
+            manifestFiles.push({
+              packageRelative: relFile,
+              gameRelative: relFile,
+              mode: 'replace',
+            });
+            continue;
+          }
+        } catch {
+          // Fall through
+        }
+      } else if (lower.endsWith('.txt')) {
+        try {
+          const rawTxt = await readFile(srcPath, 'utf8');
+          const patchedTxt = patchPlainParagraphs(rawTxt, fileEntries);
+          if (patchedTxt.updated) {
+            const destTxt = join(payloadDir, relFile);
+            await mkdir(dirname(destTxt), { recursive: true });
+            await writeFile(destTxt, patchedTxt.text, 'utf8');
+            manifestFiles.push({
+              packageRelative: relFile,
+              gameRelative: relFile,
+              mode: 'replace',
+            });
+            continue;
+          }
+        } catch {
+          // Fall through
+        }
+      } else if (lower.endsWith('.xml')) {
+        try {
+          const rawXml = await readFile(srcPath, 'utf8');
+          const byIdx = new Map<number, string>();
+          for (const item of fileEntries) {
+            const match = item.context.match(/^XML\[(\d+)\]$/);
+            if (match?.[1]) byIdx.set(Number.parseInt(match[1], 10), item.target);
+          }
+          if (byIdx.size > 0) {
+            let idx = 0;
+            let updatedAny = false;
+            const patchedXml = rawXml.replace(/>([^<>]{2,400})</g, (full) => {
+              const tr = byIdx.get(idx);
+              idx += 1;
+              if (tr !== undefined && tr.trim()) {
+                updatedAny = true;
+                return `>${tr}<`;
+              }
+              return full;
+            });
+            if (updatedAny) {
+              const destXml = join(payloadDir, relFile);
+              await mkdir(dirname(destXml), { recursive: true });
+              await writeFile(destXml, patchedXml, 'utf8');
+              manifestFiles.push({
+                packageRelative: relFile,
+                gameRelative: relFile,
+                mode: 'replace',
+              });
+              continue;
+            }
+          }
+        } catch {
+          // Fall through
+        }
+      } else if (lower.endsWith('.po')) {
+        try {
+          const rawPo = await readFile(srcPath, 'utf8');
+          const transBySource = new Map(fileEntries.map((e) => [e.source, e.target]));
+          const patched = patchPoContent(rawPo, transBySource);
+          if (patched.updated) {
+            const destPo = join(payloadDir, relFile);
+            await mkdir(dirname(destPo), { recursive: true });
+            await writeFile(destPo, patched.text, 'utf8');
+            manifestFiles.push({
+              packageRelative: relFile,
+              gameRelative: relFile,
+              mode: 'replace',
+            });
+            continue;
+          }
+        } catch {
+          // Fall through to standalone bundle
+        }
+      }
+    }
+
+    const bundleRel = 'hokavh_vi_localization.json';
+    await writeFile(
+      join(payloadDir, bundleRel),
+      JSON.stringify(
+        {
+          game: input.gameName,
+          engine: input.engine,
+          version: input.version,
+          translations: preparedEntries.map((e) => ({
+            file: e.file,
+            context: e.context,
+            source: e.source,
+            target: e.target,
+          })),
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    manifestFiles.push({
+      packageRelative: bundleRel,
+      gameRelative: bundleRel,
+      mode: 'add',
+    });
+
+    if (copiedFontName) {
+      const fontRel = `hokavh_fonts/${copiedFontName}`;
+      const fontDest = join(payloadDir, fontRel);
+      await mkdir(dirname(fontDest), { recursive: true });
+      await copyFile(input.fontFilePath!, fontDest);
+      manifestFiles.push({
+        packageRelative: fontRel,
+        gameRelative: fontRel,
+        mode: 'add',
+      });
+    }
+  }
+
+  if (input.useDirectXOverlay) {
+    const antiCheat = await scanAntiCheat(input.gamePath);
+    if (antiCheat.detected) {
+      throw new Error(
+        `Phát hiện Anti-Cheat (${antiCheat.systems.join(', ')}). HOKAVH đã chặn đóng gói Proxy DLL DirectX để bảo vệ tài khoản của bạn. Hãy tắt tùy chọn Overlay DirectX khi đóng gói.`,
+      );
+    }
+
+    const dllStatus = getOverlayDllStatus();
+    if (!dllStatus.available || !dllStatus.dllPath) {
+      throw new Error(
+        `Chưa tìm thấy tệp hokavh_overlay.dll tại ${dllStatus.expectedPath}. Hãy biên dịch packages/overlay-dll bằng Cargo trước khi đóng gói Overlay DirectX.`,
+      );
+    }
+
+    const proxyName = input.overlayProxyName === 'dxgi.dll' ? 'dxgi.dll' : 'version.dll';
+    const unrealWin64Dir = join(input.gamePath, 'Binaries', 'Win64');
+    const relPrefix =
+      input.engine === 'Unreal Engine' && existsSync(unrealWin64Dir)
+        ? 'Binaries/Win64/'
+        : '';
+
+    const dllRel = `${relPrefix}${proxyName}`;
+    const dllDest = join(payloadDir, dllRel);
+    await mkdir(dirname(dllDest), { recursive: true });
+    await copyFile(dllStatus.dllPath, dllDest);
+    manifestFiles.push({
+      packageRelative: dllRel,
+      gameRelative: dllRel,
+      mode: 'add',
+    });
+
+    const configRel = `${relPrefix}hokavh_overlay.json`;
+    const configDest = join(payloadDir, configRel);
+    await writeFile(
+      configDest,
+      JSON.stringify(
+        {
+          creditsText: effectiveCreditText,
+          splashSeconds: input.overlaySplashSeconds ?? 4.5,
+          showCornerWatermark: input.showCreditsBanner !== false,
+          toggleHotkey: 'Shift+V',
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    manifestFiles.push({
+      packageRelative: configRel,
+      gameRelative: configRel,
+      mode: 'add',
+    });
+  }
+
+  const builtAt = new Date().toISOString();
+  const manifest: PackageManifest = {
+    packageId,
+    packageName,
+    projectId: input.projectId,
+    projectName: input.projectName,
+    gameName: input.gameName,
+    engine: input.engine,
+    platform: input.platform,
+    version: input.version,
+    preferSafeMod: input.preferSafeMod,
+    fontFileName: copiedFontName,
+    translatedCount: translatedEntries.length,
+    builtAt,
+    releaseNotes: input.releaseNotes,
+    files: manifestFiles,
+  };
+
+  await writeFile(
+    join(packageDir, 'hokapack-manifest.json'),
+    JSON.stringify(manifest, null, 2),
+    'utf8',
+  );
+
+  return {
+    packageId,
+    packageName,
+    packageDir,
+    filesWritten: manifestFiles.map((f) => f.gameRelative),
+    translatedCount: translatedEntries.length,
+    builtAt,
+    containsProxyDll: Boolean(input.useDirectXOverlay),
+  };
+}
+
+export async function installLocalizationPackage(params: {
+  packageDir: string;
+  gamePath: string;
+  gameName: string;
+  backupsDir: string;
+  autoBackup: boolean;
+}): Promise<InstallPackageResult> {
+  if (!existsSync(params.gamePath)) {
+    throw new Error('Thư mục cài đặt game không tồn tại trên máy.');
+  }
+
+  const manifestPath = join(params.packageDir, 'hokapack-manifest.json');
+  if (!existsSync(manifestPath)) {
+    throw new Error('Không tìm thấy gói Việt hóa đã đóng gói. Hãy chạy Đóng gói trước.');
+  }
+
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as PackageManifest;
+  const hasProxyDll = manifest.files.some((item) =>
+    /(^|[\\/])(version|dxgi)\.dll$/i.test(item.gameRelative),
+  );
+  if (hasProxyDll) {
+    const antiCheat = await scanAntiCheat(params.gamePath);
+    if (antiCheat.detected) {
+      throw new Error(
+        `Gói này có chứa Proxy DLL DirectX (version.dll / dxgi.dll) nhưng thư mục game lại có Anti-Cheat (${antiCheat.systems.join(', ')}). HOKAVH đã hủy cài đặt để tránh nguy cơ bị chặn hoặc khóa tài khoản.`,
+      );
+    }
+  }
+
+  let backupFolderPath: string | undefined;
+
+  if (params.autoBackup) {
+    const backupRes = await createGameBackup({
+      gameName: params.gameName,
+      gamePath: params.gamePath,
+      backupsDir: params.backupsDir,
+    });
+    backupFolderPath = backupRes.backupFolderPath;
+  }
+
+  const payloadDir = join(params.packageDir, 'payload');
+  if (existsSync(payloadDir)) {
+    await copyDirFiles(payloadDir, params.gamePath);
+  }
+
+  const receipt: InstallReceipt = {
+    installedAt: new Date().toISOString(),
+    packageId: manifest.packageId,
+    packageName: manifest.packageName,
+    backupFolderPath,
+    installedFiles: manifest.files.map((f) => ({
+      gameRelative: f.gameRelative,
+      mode: f.mode,
+    })),
+  };
+
+  await writeFile(
+    join(params.gamePath, '.hokavh-installed.json'),
+    JSON.stringify(receipt, null, 2),
+    'utf8',
+  );
+
+  return {
+    installedFiles: manifest.files.map((f) => f.gameRelative),
+    backupFolderPath,
+    message: `Đã cài đặt ${manifest.files.length} tệp Việt hóa vào "${params.gameName}".`,
+  };
+}
+
+export async function uninstallLocalizationPackage(params: {
+  gamePath: string;
+}): Promise<{ removedFilesCount: number; backupFolderPath?: string }> {
+  const receiptPath = join(params.gamePath, '.hokavh-installed.json');
+  if (!existsSync(receiptPath)) {
+    return { removedFilesCount: 0 };
+  }
+
+  const receipt = JSON.parse(await readFile(receiptPath, 'utf8')) as InstallReceipt;
+  let removedFilesCount = 0;
+
+  for (const item of receipt.installedFiles) {
+    if (item.mode === 'add') {
+      const targetPath = join(params.gamePath, item.gameRelative);
+      if (existsSync(targetPath)) {
+        await rm(targetPath, { force: true });
+        removedFilesCount += 1;
+      }
+    }
+  }
+
+  // Nếu có sao lưu của tệp bị thay thế ('replace'), khôi phục lại tệp gốc
+  if (receipt.backupFolderPath && existsSync(join(receipt.backupFolderPath, 'files'))) {
+    for (const item of receipt.installedFiles) {
+      if (item.mode === 'replace') {
+        const backupFile = join(receipt.backupFolderPath, 'files', item.gameRelative);
+        const targetPath = join(params.gamePath, item.gameRelative);
+        if (existsSync(backupFile)) {
+          await mkdir(dirname(targetPath), { recursive: true });
+          await copyFile(backupFile, targetPath);
+          removedFilesCount += 1;
+        }
+      }
+    }
+  }
+
+  // Dọn thư mục game/tl/vietnamese nếu trống
+  const renpyTlDir = join(params.gamePath, 'game', 'tl', 'vietnamese');
+  if (existsSync(renpyTlDir)) {
+    try {
+      const remaining = await readdir(renpyTlDir);
+      if (remaining.length === 0) {
+        await rm(renpyTlDir, { recursive: true, force: true });
+      } else {
+        const fontsDir = join(renpyTlDir, 'fonts');
+        if (existsSync(fontsDir) && (await readdir(fontsDir)).length === 0) {
+          await rm(fontsDir, { recursive: true, force: true });
+        }
+        if ((await readdir(renpyTlDir)).length === 0) {
+          await rm(renpyTlDir, { recursive: true, force: true });
+        }
+      }
+    } catch {
+      // Bỏ qua nếu không xóa được thư mục rỗng
+    }
+  }
+
+  await rm(receiptPath, { force: true });
+
+  return {
+    removedFilesCount,
+    backupFolderPath: receipt.backupFolderPath,
+  };
+}
+
+export async function listAvailablePackagesInRoot(projectsDir: string): Promise<string[]> {
+  const packagesDir = join(resolveProjectsRoot(projectsDir), 'packages');
+  if (!existsSync(packagesDir)) return [];
+  try {
+    const dirs = await readdir(packagesDir, { withFileTypes: true });
+    return dirs
+      .filter((d) => d.isDirectory())
+      .map((d) => relative(packagesDir, join(packagesDir, d.name)));
+  } catch {
+    return [];
+  }
+}

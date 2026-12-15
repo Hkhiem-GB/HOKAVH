@@ -1,0 +1,11 @@
+{
+  "name": "@hokavh/database",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "dependencies": {
+    "mongoose": "^9.13.4"
+  }
+}

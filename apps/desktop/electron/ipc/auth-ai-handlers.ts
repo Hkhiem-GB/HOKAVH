@@ -1,0 +1,33 @@
+import { ipcMain } from 'electron';
+import { discoverAllAIModels } from '../services/ai-models';
+import { translateEntriesWithAI } from '../services/ai-translator';
+import type { TranslateBatchRequest } from '../services/ai-translator';
+import { getEnvSummary } from '../services/env';
+import {
+  getGoogleAccountStatus,
+  signInWithGoogle,
+  signOutGoogle,
+} from '../services/google-auth';
+
+export function registerAuthAndAiHandlers(): void {
+  ipcMain.handle('env:get-summary', () => getEnvSummary());
+
+  ipcMain.handle('auth:get-session', async () => getGoogleAccountStatus());
+
+  ipcMain.handle('auth:sign-in-google', async () => signInWithGoogle());
+
+  ipcMain.handle('auth:sign-out-google', async () => {
+    await signOutGoogle();
+    return getGoogleAccountStatus();
+  });
+
+  ipcMain.handle(
+    'ai:get-models',
+    async (_event, keys?: { openaiApiKey?: string; geminiApiKey?: string }) =>
+      discoverAllAIModels(keys),
+  );
+
+  ipcMain.handle('ai:translate-entries', async (_event, request: TranslateBatchRequest) =>
+    translateEntriesWithAI(request),
+  );
+}

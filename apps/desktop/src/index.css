@@ -1,0 +1,66 @@
+@import "tailwindcss";
+@font-face {
+  font-family: "Chopsic";
+  src: url("/fonts/Chopsic.otf") format("opentype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  font-family: "Segoe UI", sans-serif;
+  color: #f3f4f6;
+  background: #111318;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+
+  --bg-primary: #111318;
+  --bg-secondary: #171a21;
+  --bg-tertiary: #1d222c;
+  --border: #292e39;
+  --accent: #e5484d;
+  --accent-soft: rgba(229, 72, 77, 0.12);
+  --text-primary: #f3f4f6;
+  --text-secondary: #969ead;
+  --text-muted: #626b7a;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-width: 800px;
+  min-height: 100vh;
+  background: var(--bg-primary);
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:focus-visible,
+input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+#root {
+  min-height: 100vh;
+  width: 100%;
+}
+.brand-name strong {
+  font-family: "Chopsic", sans-serif;
+  font-weight: 400;
+  letter-spacing: 1px;
+}
