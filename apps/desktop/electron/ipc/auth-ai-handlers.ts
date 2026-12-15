@@ -2,7 +2,7 @@ import { ipcMain } from 'electron';
 import { discoverAllAIModels } from '../services/ai-models';
 import { translateEntriesWithAI } from '../services/ai-translator';
 import type { TranslateBatchRequest } from '../services/ai-translator';
-import { getEnvSummary } from '../services/env';
+import { getEnvSummary, saveUserGoogleOAuthConfig } from '../services/env';
 import {
   getGoogleAccountStatus,
   signInWithGoogle,
@@ -11,6 +11,12 @@ import {
 
 export function registerAuthAndAiHandlers(): void {
   ipcMain.handle('env:get-summary', () => getEnvSummary());
+
+  ipcMain.handle(
+    'auth:save-oauth-config',
+    (_event, params: { clientId: string; clientSecret?: string }) =>
+      saveUserGoogleOAuthConfig(params.clientId, params.clientSecret ?? ''),
+  );
 
   ipcMain.handle('auth:get-session', async () => getGoogleAccountStatus());
 

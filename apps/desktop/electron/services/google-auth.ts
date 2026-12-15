@@ -178,7 +178,7 @@ export async function signInWithGoogle(): Promise<PublicGoogleAccount> {
   const env = getEnvConfig();
   if (!env.googleClientId) {
     throw new Error(
-      'Chưa cấu hình GOOGLE_OAUTH_CLIENT_ID trong file .env. Hãy điền Client ID của Google Cloud (Desktop app) rồi thử lại.',
+      'Chưa cấu hình Google OAuth Client ID. Hãy nhập Client ID của Google Cloud (Desktop app) ngay trong mục Cài đặt -> Tài khoản Google hoặc trong file .env rồi thử lại.',
     );
   }
 

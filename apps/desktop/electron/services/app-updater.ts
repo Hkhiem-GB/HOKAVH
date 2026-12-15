@@ -1,4 +1,6 @@
 import { app, shell } from 'electron';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 import { getEnvConfig } from './env';
 
 export type AppUpdateCheckResult = {
@@ -92,9 +94,10 @@ export async function checkAppUpdates(): Promise<AppUpdateCheckResult> {
 
     const latestVersion = (data.tag_name || currentVersion).replace(/^v/i, '');
     const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
-    const exeAsset = (data.assets ?? []).find((asset) =>
-      /\.(exe|msi|zip)$/i.test(asset.name ?? ''),
-    );
+    const assets = data.assets ?? [];
+    const exeAsset =
+      assets.find((asset) => /setup.*\.exe$/i.test(asset.name ?? '')) ??
+      assets.find((asset) => /\.(exe|msi|zip)$/i.test(asset.name ?? ''));
 
     return {
       currentVersion,
@@ -130,4 +133,59 @@ export async function openSafeExternalUrl(url: string): Promise<void> {
     throw new Error('Chỉ hỗ trợ mở đường dẫn HTTP/HTTPS hợp lệ.');
   }
   await shell.openExternal(parsed.toString());
+}
+
+export async function downloadAndInstallUpdate(
+  url: string,
+): Promise<{ started: boolean; filePath: string }> {
+  const parsed = new URL(url);
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Chỉ hỗ trợ tải bản cập nhật qua HTTPS.');
+  }
+
+  const allowedHosts = [
+    'github.com',
+    'objects.githubusercontent.com',
+    'release-assets.githubusercontent.com',
+  ];
+  const isAllowedHost = allowedHosts.some(
+    (host) => parsed.hostname === host || parsed.hostname.endsWith(`.${host}`),
+  );
+  if (!isAllowedHost) {
+    throw new Error('Nguồn tải bản cập nhật không nằm trong tên miền GitHub hợp lệ.');
+  }
+
+  const response = await fetch(parsed.toString(), {
+    headers: { 'User-Agent': `HOKAVH/${app.getVersion()}` },
+    redirect: 'follow',
+  });
+
+  if (!response.ok) {
+    throw new Error(`Không tải được tệp cài đặt (HTTP ${response.status}).`);
+  }
+
+  const rawName = basename(parsed.pathname) || 'HOKAVH-Update-Setup.exe';
+  const safeName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_');
+  if (!/\.exe$/i.test(safeName)) {
+    await shell.openExternal(parsed.toString());
+    return { started: false, filePath: '' };
+  }
+
+  const updateDir = join(app.getPath('temp'), 'hokavh-updates');
+  await mkdir(updateDir, { recursive: true });
+  const destPath = join(updateDir, safeName);
+
+  const bytes = Buffer.from(await response.arrayBuffer());
+  await writeFile(destPath, bytes);
+
+  const openError = await shell.openPath(destPath);
+  if (openError) {
+    throw new Error(`Đã tải tệp về ${destPath} nhưng không mở được trình cài đặt: ${openError}`);
+  }
+
+  setTimeout(() => {
+    app.quit();
+  }, 450);
+
+  return { started: true, filePath: destPath };
 }

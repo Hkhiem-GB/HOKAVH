@@ -6,8 +6,11 @@ import type { AppSettings } from '../../types/workspace';
 type SettingsPageProps = {
   settings: AppSettings;
   appVersion: string;
+  envSummary: EnvSummary | null;
   updateCheck: AppUpdateCheckResult | null;
   isCheckingUpdates: boolean;
+  isDownloadingUpdate: boolean;
+  updateError: string;
   googleAccount: PublicGoogleAccount | null;
   aiDiscovery: AllAIModelsDiscovery | null;
   authError: string;
@@ -16,6 +19,7 @@ type SettingsPageProps = {
   onUpdateSettings: (next: AppSettings) => void;
   onSignInGoogle: () => Promise<void>;
   onSignOutGoogle: () => Promise<void>;
+  onSaveGoogleOAuthConfig: (clientId: string, clientSecret: string) => Promise<void>;
   onRefreshAIModels: () => Promise<void>;
   onCheckUpdates: () => Promise<void>;
   onOpenUpdateDownload: (url: string) => Promise<void>;
@@ -24,8 +28,11 @@ type SettingsPageProps = {
 export default function SettingsPage({
   settings,
   appVersion,
+  envSummary,
   updateCheck,
   isCheckingUpdates,
+  isDownloadingUpdate,
+  updateError,
   googleAccount,
   aiDiscovery,
   authError,
@@ -34,6 +41,7 @@ export default function SettingsPage({
   onUpdateSettings,
   onSignInGoogle,
   onSignOutGoogle,
+  onSaveGoogleOAuthConfig,
   onRefreshAIModels,
   onCheckUpdates,
   onOpenUpdateDownload,
@@ -41,6 +49,29 @@ export default function SettingsPage({
   const [savedNotice, setSavedNotice] = useState(false);
   const [pickError, setPickError] = useState('');
   const [pickingField, setPickingField] = useState<'projectsDir' | 'backupsDir' | null>(null);
+  const [showOAuthEditor, setShowOAuthEditor] = useState(false);
+  const [oauthClientIdInput, setOauthClientIdInput] = useState('');
+  const [oauthClientSecretInput, setOauthClientSecretInput] = useState('');
+  const [isSavingOAuth, setIsSavingOAuth] = useState(false);
+  const [oauthNotice, setOauthNotice] = useState('');
+
+  const needsOAuthSetup = envSummary !== null && !envSummary.hasGoogleClientId;
+
+  const handleSaveOAuth = async () => {
+    setIsSavingOAuth(true);
+    setOauthNotice('');
+    try {
+      await onSaveGoogleOAuthConfig(oauthClientIdInput, oauthClientSecretInput);
+      setShowOAuthEditor(false);
+      setOauthNotice(
+        oauthClientIdInput.trim()
+          ? 'Đã lưu cấu hình Google OAuth trên máy. Bạn có thể bấm Đăng nhập bằng Google ngay.'
+          : 'Đã xóa cấu hình Google OAuth tùy chỉnh.',
+      );
+    } finally {
+      setIsSavingOAuth(false);
+    }
+  };
 
   const handleSave = () => {
     setSavedNotice(true);
@@ -88,6 +119,8 @@ export default function SettingsPage({
 
       {pickError && <div className="workspace-notice warning">{pickError}</div>}
       {authError && <div className="workspace-notice warning">{authError}</div>}
+      {oauthNotice && <div className="workspace-notice success">{oauthNotice}</div>}
+      {updateError && <div className="workspace-notice warning">{updateError}</div>}
 
       <div className="workspace-grid-2">
         <Card>
@@ -123,14 +156,79 @@ export default function SettingsPage({
               </Button>
             </div>
           ) : (
-            <div className="workspace-actions-row">
-              <Button
-                variant="primary"
-                loading={isSigningInGoogle}
-                onClick={() => void onSignInGoogle()}
-              >
-                {isSigningInGoogle ? 'Đang chờ trình duyệt...' : 'Đăng nhập bằng Google'}
-              </Button>
+            <div className="workspace-checklist">
+              {needsOAuthSetup && (
+                <div className="workspace-notice warning" style={{ marginBottom: 0 }}>
+                  Bản phát hành này chưa được nhúng sẵn Google OAuth Client ID. Bạn có thể nhập
+                  Client ID (Google Cloud → Desktop app) bên dưới để đăng nhập Google, hoặc dùng
+                  trực tiếp Gemini API Key cá nhân ở phần dưới.
+                </div>
+              )}
+
+              <div className="workspace-actions-row">
+                <Button
+                  variant="primary"
+                  loading={isSigningInGoogle}
+                  disabled={needsOAuthSetup}
+                  onClick={() => void onSignInGoogle()}
+                >
+                  {isSigningInGoogle ? 'Đang chờ trình duyệt...' : 'Đăng nhập bằng Google'}
+                </Button>
+
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setShowOAuthEditor((prev) => !prev)}
+                >
+                  {showOAuthEditor || needsOAuthSetup
+                    ? 'Ẩn cấu hình OAuth'
+                    : envSummary?.googleOAuthSource === 'user-config'
+                      ? 'Sửa Google OAuth'
+                      : 'Cấu hình OAuth riêng'}
+                </Button>
+              </div>
+
+              {(showOAuthEditor || needsOAuthSetup) && (
+                <div className="workspace-form-grid" style={{ marginTop: 8 }}>
+                  <div className="workspace-field full">
+                    <label htmlFor="settings-google-client-id">
+                      Google OAuth Client ID (Desktop app)
+                    </label>
+                    <input
+                      id="settings-google-client-id"
+                      className="workspace-input"
+                      placeholder="1234567890-xxxx.apps.googleusercontent.com"
+                      value={oauthClientIdInput}
+                      onChange={(event) => setOauthClientIdInput(event.target.value)}
+                    />
+                  </div>
+                  <div className="workspace-field full">
+                    <label htmlFor="settings-google-client-secret">
+                      Google OAuth Client Secret (nếu Google Cloud yêu cầu)
+                    </label>
+                    <input
+                      id="settings-google-client-secret"
+                      type="password"
+                      className="workspace-input"
+                      placeholder="GOCSPX-..."
+                      value={oauthClientSecretInput}
+                      onChange={(event) => setOauthClientSecretInput(event.target.value)}
+                    />
+                  </div>
+                  <div className="workspace-actions-row">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      loading={isSavingOAuth}
+                      onClick={() => void handleSaveOAuth()}
+                    >
+                      Lưu cấu hình Google OAuth
+                    </Button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </Card>
@@ -186,13 +284,16 @@ export default function SettingsPage({
                 <Button
                   variant="primary"
                   size="sm"
+                  loading={isDownloadingUpdate}
                   onClick={() =>
                     void onOpenUpdateDownload(
                       (updateCheck.downloadUrl || updateCheck.releaseUrl) ?? '',
                     )
                   }
                 >
-                  Cập nhật ngay (v{updateCheck.latestVersion})
+                  {isDownloadingUpdate
+                    ? 'Đang tải & cài đặt...'
+                    : `Cập nhật ngay (v${updateCheck.latestVersion})`}
                 </Button>
               )}
             </div>

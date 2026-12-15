@@ -196,10 +196,13 @@ function App() {
   });
   const [settings, setSettings] = useState<AppSettings>(initialState.settings);
 
-  const [appVersion, setAppVersion] = useState('1.0.0');
+  const [appVersion, setAppVersion] = useState('1.0.1');
   const [updateCheck, setUpdateCheck] = useState<AppUpdateCheckResult | null>(null);
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
+  const [isDownloadingUpdate, setIsDownloadingUpdate] = useState(false);
+  const [updateError, setUpdateError] = useState('');
 
+  const [envSummary, setEnvSummary] = useState<EnvSummary | null>(null);
   const [dbStatus, setDbStatus] = useState<DatabaseStatus | null>(null);
   const [googleAccount, setGoogleAccount] = useState<PublicGoogleAccount | null>(null);
   const [aiDiscovery, setAiDiscovery] = useState<AllAIModelsDiscovery | null>(null);
@@ -268,16 +271,18 @@ function App() {
       if (!window.hokavh) return;
 
       try {
-        const [version, session, dbResult] = await Promise.all([
+        const [version, session, dbResult, summary] = await Promise.all([
           window.hokavh.getAppVersion(),
           window.hokavh.getGoogleSession(),
           window.hokavh.loadWorkspace(),
+          window.hokavh.getEnvSummary(),
         ]);
 
         if (!mounted) return;
         if (version) setAppVersion(version);
         setGoogleAccount(session);
         setDbStatus(dbResult.status);
+        setEnvSummary(summary);
 
         if (dbResult.status.connected && dbResult.snapshot) {
           const snap = dbResult.snapshot;
@@ -410,12 +415,21 @@ function App() {
       setGoogleAccount(account);
       await refreshAIModels();
     } catch (error) {
-      setAuthError(
-        error instanceof Error ? error.message : 'Không thể hoàn tất đăng nhập Google.',
-      );
+      const raw = error instanceof Error ? error.message : 'Không thể hoàn tất đăng nhập Google.';
+      const clean = raw
+        .replace(/^Error invoking remote method '[^']+':\s*/i, '')
+        .replace(/^Error:\s*/i, '');
+      setAuthError(clean);
     } finally {
       setIsSigningInGoogle(false);
     }
+  };
+
+  const handleSaveGoogleOAuthConfig = async (clientId: string, clientSecret: string) => {
+    if (!window.hokavh?.saveGoogleOAuthConfig) return;
+    setAuthError('');
+    const nextSummary = await window.hokavh.saveGoogleOAuthConfig({ clientId, clientSecret });
+    setEnvSummary(nextSummary);
   };
 
   const handleSignOutGoogle = async () => {
@@ -428,6 +442,7 @@ function App() {
 
   const handleCheckUpdates = async () => {
     if (!window.hokavh?.checkAppUpdates) return;
+    setUpdateError('');
     setIsCheckingUpdates(true);
     try {
       const result = await window.hokavh.checkAppUpdates();
@@ -438,7 +453,23 @@ function App() {
   };
 
   const handleOpenUpdateDownload = async (url: string) => {
-    if (!url || !window.hokavh?.openExternalUrl) return;
+    if (!url || !window.hokavh) return;
+    setUpdateError('');
+    if (/\.exe(\?|$)/i.test(url) && window.hokavh.downloadAndInstallUpdate) {
+      setIsDownloadingUpdate(true);
+      try {
+        await window.hokavh.downloadAndInstallUpdate(url);
+        return;
+      } catch (error) {
+        const msg =
+          error instanceof Error ? error.message : 'Không thể tải tự động bản cập nhật.';
+        setUpdateError(
+          `${msg.replace(/^Error invoking remote method '[^']+':\s*/i, '').replace(/^Error:\s*/i, '')} Đang mở link tải trên trình duyệt...`,
+        );
+      } finally {
+        setIsDownloadingUpdate(false);
+      }
+    }
     await window.hokavh.openExternalUrl(url);
   };
 
@@ -1394,8 +1425,11 @@ function App() {
           <SettingsPage
             settings={settings}
             appVersion={appVersion}
+            envSummary={envSummary}
             updateCheck={updateCheck}
             isCheckingUpdates={isCheckingUpdates}
+            isDownloadingUpdate={isDownloadingUpdate}
+            updateError={updateError}
             googleAccount={googleAccount}
             aiDiscovery={aiDiscovery}
             authError={authError}
@@ -1404,6 +1438,7 @@ function App() {
             onUpdateSettings={setSettings}
             onSignInGoogle={handleSignInGoogle}
             onSignOutGoogle={handleSignOutGoogle}
+            onSaveGoogleOAuthConfig={handleSaveGoogleOAuthConfig}
             onRefreshAIModels={() => refreshAIModels()}
             onCheckUpdates={handleCheckUpdates}
             onOpenUpdateDownload={handleOpenUpdateDownload}

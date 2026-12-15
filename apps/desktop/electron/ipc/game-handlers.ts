@@ -3,7 +3,11 @@ import type { BrowserWindow } from 'electron';
 import { readFile, stat } from 'node:fs/promises';
 import { basename, extname, isAbsolute, join } from 'node:path';
 import { scanAntiCheat } from '../services/anti-cheat';
-import { checkAppUpdates, openSafeExternalUrl } from '../services/app-updater';
+import {
+  checkAppUpdates,
+  downloadAndInstallUpdate,
+  openSafeExternalUrl,
+} from '../services/app-updater';
 import { createGameBackup, restoreGameBackup } from '../services/game-backup';
 import { detectGame } from '../services/game-detection';
 import { extractGameText } from '../services/game-extraction';
@@ -297,5 +301,9 @@ export function registerGameHandlers(getMainWindow: () => BrowserWindow | null):
 
   ipcMain.handle('app:open-external', async (_event, url: string) =>
     openSafeExternalUrl(url),
+  );
+
+  ipcMain.handle('app:download-install-update', async (_event, url: string) =>
+    downloadAndInstallUpdate(url),
   );
 }

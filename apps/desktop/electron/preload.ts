@@ -29,6 +29,11 @@ const hokavhAPI = {
 
   openExternalUrl: (url: string): Promise<void> => ipcRenderer.invoke('app:open-external', url),
 
+  downloadAndInstallUpdate: (
+    url: string,
+  ): Promise<{ started: boolean; filePath: string }> =>
+    ipcRenderer.invoke('app:download-install-update', url),
+
   selectGameDirectory: (): Promise<GameDetectionResult | null> =>
     ipcRenderer.invoke('game:select-directory'),
 
@@ -89,6 +94,9 @@ const hokavhAPI = {
     ipcRenderer.invoke('backup:restore', params),
 
   getEnvSummary: () => ipcRenderer.invoke('env:get-summary'),
+
+  saveGoogleOAuthConfig: (params: { clientId: string; clientSecret?: string }) =>
+    ipcRenderer.invoke('auth:save-oauth-config', params),
 
   getDatabaseStatus: () => ipcRenderer.invoke('db:status'),
 

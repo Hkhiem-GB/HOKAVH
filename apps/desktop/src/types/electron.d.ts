@@ -26,6 +26,7 @@ declare global {
     hasMongoUri: boolean;
     mongodbDbName: string;
     hasGoogleClientId: boolean;
+    googleOAuthSource: 'env' | 'user-config' | 'bundled' | 'none';
     hasGeminiApiKey: boolean;
     hasOpenAiApiKey: boolean;
   };
@@ -194,6 +195,7 @@ declare global {
       getAppVersion: () => Promise<string>;
       checkAppUpdates: () => Promise<AppUpdateCheckResult>;
       openExternalUrl: (url: string) => Promise<void>;
+      downloadAndInstallUpdate: (url: string) => Promise<{ started: boolean; filePath: string }>;
       selectGameDirectory: () => Promise<GameDetectionResult | null>;
       scanInstalledGames: () => Promise<ScannedGameEntry[]>;
       scanAntiCheat: (gamePath: string) => Promise<AntiCheatScanResult>;
@@ -266,6 +268,10 @@ declare global {
         backupFolderPath: string;
       }) => Promise<{ restoredFilesCount: number }>;
       getEnvSummary: () => Promise<EnvSummary>;
+      saveGoogleOAuthConfig: (params: {
+        clientId: string;
+        clientSecret?: string;
+      }) => Promise<EnvSummary>;
       getDatabaseStatus: () => Promise<DatabaseStatus>;
       reconnectDatabase: () => Promise<DatabaseStatus>;
       loadWorkspace: () => Promise<{
