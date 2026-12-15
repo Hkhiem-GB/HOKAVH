@@ -95,6 +95,8 @@ declare global {
     releaseNotes: string;
     releaseUrl: string | null;
     downloadUrl: string | null;
+    fallbackDownloadUrl?: string | null;
+    updateKind?: 'hot-patch' | 'installer' | 'portable' | 'browser';
     checkedAt: string;
     error: string | null;
   };
@@ -203,7 +205,9 @@ declare global {
       getAppVersion: () => Promise<string>;
       checkAppUpdates: () => Promise<AppUpdateCheckResult>;
       openExternalUrl: (url: string) => Promise<void>;
-      downloadAndInstallUpdate: (url: string) => Promise<{ started: boolean; filePath: string }>;
+      downloadAndInstallUpdate: (
+        target: string | { url: string; fallbackUrl?: string | null },
+      ) => Promise<{ started: boolean; filePath: string }>;
       onUpdateProgress: (callback: (progress: AppUpdateProgress) => void) => () => void;
       selectGameDirectory: () => Promise<GameDetectionResult | null>;
       scanInstalledGames: () => Promise<ScannedGameEntry[]>;

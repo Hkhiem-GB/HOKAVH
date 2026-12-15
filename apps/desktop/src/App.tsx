@@ -196,7 +196,7 @@ function App() {
   });
   const [settings, setSettings] = useState<AppSettings>(initialState.settings);
 
-  const [appVersion, setAppVersion] = useState('1.0.3');
+  const [appVersion, setAppVersion] = useState('1.0.4');
   const [updateCheck, setUpdateCheck] = useState<AppUpdateCheckResult | null>(null);
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
   const [isDownloadingUpdate, setIsDownloadingUpdate] = useState(false);
@@ -474,7 +474,7 @@ function App() {
   const handleOpenUpdateDownload = async (url: string) => {
     if (!url || !window.hokavh) return;
     setUpdateError('');
-    if (/\.exe(\?|$)/i.test(url) && window.hokavh.downloadAndInstallUpdate) {
+    if (/\.(exe|hokavh-patch)(\?|$)/i.test(url) && window.hokavh.downloadAndInstallUpdate) {
       setIsDownloadingUpdate(true);
       setUpdateProgress({
         phase: 'downloading',
@@ -484,7 +484,10 @@ function App() {
         message: 'Đang chuẩn bị tải bản cập nhật...',
       });
       try {
-        await window.hokavh.downloadAndInstallUpdate(url);
+        await window.hokavh.downloadAndInstallUpdate({
+          url,
+          fallbackUrl: updateCheck?.fallbackDownloadUrl ?? null,
+        });
         return;
       } catch (error) {
         const msg =

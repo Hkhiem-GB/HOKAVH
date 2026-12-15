@@ -30,9 +30,9 @@ const hokavhAPI = {
   openExternalUrl: (url: string): Promise<void> => ipcRenderer.invoke('app:open-external', url),
 
   downloadAndInstallUpdate: (
-    url: string,
+    target: string | { url: string; fallbackUrl?: string | null },
   ): Promise<{ started: boolean; filePath: string }> =>
-    ipcRenderer.invoke('app:download-install-update', url),
+    ipcRenderer.invoke('app:download-install-update', target),
 
   onUpdateProgress: (
     callback: (progress: {

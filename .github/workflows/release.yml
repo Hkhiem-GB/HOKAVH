@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Phiên bản phát hành (ví dụ: v1.0.3)'
+        description: 'Phiên bản phát hành (ví dụ: v1.0.4)'
         required: false
-        default: 'v1.0.3'
+        default: 'v1.0.4'
 
 permissions:
   contents: write
@@ -62,6 +62,34 @@ jobs:
           GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
         run: pnpm package:win
 
+      - name: Build fast in-app hot-update package
+        shell: pwsh
+        run: |
+          $version = node -p "require('./apps/desktop/package.json').version"
+          $electronVersion = node -p "require('./apps/desktop/node_modules/electron/package.json').version"
+          $resourcesDir = Resolve-Path "apps/desktop/release/win-unpacked/resources"
+          $stageDir = Join-Path $env:TEMP "hokavh-hotupdate-stage"
+          if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+
+          Copy-Item (Join-Path $resourcesDir "app.asar") -Destination (Join-Path $stageDir "app.asar") -Force
+          if (Test-Path (Join-Path $resourcesDir "app.asar.unpacked")) {
+            Copy-Item (Join-Path $resourcesDir "app.asar.unpacked") -Destination (Join-Path $stageDir "app.asar.unpacked") -Recurse -Force
+          }
+          if (Test-Path (Join-Path $resourcesDir "overlay")) {
+            Copy-Item (Join-Path $resourcesDir "overlay") -Destination (Join-Path $stageDir "overlay") -Recurse -Force
+          }
+
+          @{
+            version = $version
+            electronVersion = $electronVersion
+          } | ConvertTo-Json | Set-Content -Path (Join-Path $stageDir "hotupdate-manifest.json") -Encoding UTF8
+
+          $patchPath = Join-Path (Resolve-Path "apps/desktop/release") "HOKAVH-HotUpdate-$version.hokavh-patch"
+          if (Test-Path $patchPath) { Remove-Item $patchPath -Force }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($stageDir, $patchPath, [System.IO.Compression.CompressionLevel]::Fastest, $false)
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -71,3 +99,4 @@ jobs:
           files: |
             apps/desktop/release/HOKAVH-Installer-*.exe
             apps/desktop/release/HOKAVH-Portable-*.exe
+            apps/desktop/release/HOKAVH-HotUpdate-*.hokavh-patch

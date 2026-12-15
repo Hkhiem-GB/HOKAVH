@@ -303,12 +303,21 @@ export function registerGameHandlers(getMainWindow: () => BrowserWindow | null):
     openSafeExternalUrl(url),
   );
 
-  ipcMain.handle('app:download-install-update', async (_event, url: string) =>
-    downloadAndInstallUpdate(url, (progress) => {
-      const win = getMainWindow();
-      if (win && !win.isDestroyed()) {
-        win.webContents.send('app:update-progress', progress);
-      }
-    }),
+  ipcMain.handle(
+    'app:download-install-update',
+    async (_event, target: string | { url: string; fallbackUrl?: string | null }) => {
+      const url = typeof target === 'string' ? target : target.url;
+      const fallbackUrl = typeof target === 'string' ? null : (target.fallbackUrl ?? null);
+      return downloadAndInstallUpdate(
+        url,
+        (progress) => {
+          const win = getMainWindow();
+          if (win && !win.isDestroyed()) {
+            win.webContents.send('app:update-progress', progress);
+          }
+        },
+        fallbackUrl,
+      );
+    },
   );
 }
