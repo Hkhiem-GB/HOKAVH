@@ -1,5 +1,5 @@
 import { getEnvConfig } from './env';
-import { getValidGoogleAccessToken } from './google-auth';
+import { getGoogleAccountStatus, getValidGoogleAccessToken } from './google-auth';
 
 export type TranslateEntryInput = {
   id: string;
@@ -216,11 +216,13 @@ async function translateWithGemini(
 ): Promise<{ results: TranslatedItemResult[]; usedModel: string }> {
   const env = getEnvConfig();
   const apiKey = req.geminiApiKey?.trim() || env.geminiApiKey;
-  const oauthToken = apiKey ? null : await getValidGoogleAccessToken();
+  const googleAccount = apiKey ? null : await getGoogleAccountStatus();
+  const oauthToken =
+    !apiKey && googleAccount?.hasGeminiScope ? await getValidGoogleAccessToken() : null;
 
   if (!apiKey && !oauthToken) {
     throw new Error(
-      'Chưa có Gemini API Key hoặc phiên Google có quyền Gemini API. Hãy kiểm tra phần Cài đặt.',
+      'Chưa có Gemini API Key. Hãy lấy khóa miễn phí tại Google AI Studio và nhập vào phần Cài đặt.',
     );
   }
 

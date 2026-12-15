@@ -129,7 +129,7 @@ export default function SettingsPage({
           <div className="workspace-section-head">
             <div>
               <h3>Tài khoản Google</h3>
-              <p>Đăng nhập tài khoản Google để xác thực người dùng và kiểm tra quyền Gemini AI.</p>
+              <p>Đăng nhập tài khoản Google để xác thực người dùng và đồng bộ hồ sơ trên HOKAVH.</p>
             </div>
             <Badge variant={googleAccount?.signedIn ? 'success' : 'default'}>
               {googleAccount?.signedIn ? 'Đã đăng nhập' : 'Chưa đăng nhập'}
@@ -149,8 +149,7 @@ export default function SettingsPage({
                 <strong>{googleAccount.name}</strong>
                 <p>{googleAccount.email}</p>
                 <p style={{ marginTop: 4 }}>
-                  Quyền Gemini API:{' '}
-                  {googleAccount.hasGeminiScope ? 'Đã cấp quyền' : 'Chưa cấp quyền Gemini API'}
+                  Trạng thái: Đã xác thực tài khoản Google
                 </p>
               </div>
               <Button variant="ghost" size="sm" onClick={() => void onSignOutGoogle()}>
@@ -420,7 +419,7 @@ export default function SettingsPage({
                     <>
                       <p style={{ marginTop: 6 }}>
                         {providerKey === 'gemini'
-                          ? 'Chưa lấy được model khả dụng. Hãy đăng nhập Google (cấp quyền Gemini API) hoặc nhập Gemini API Key cá nhân bên dưới.'
+                          ? 'Chưa có Gemini API Key. Hãy lấy khóa miễn phí tại Google AI Studio và nhập vào ô API Key Gemini AI bên dưới.'
                           : 'Chưa lấy được model khả dụng. Hãy nhập OpenAI / ChatGPT API Key cá nhân bên dưới để kiểm tra.'}
                       </p>
                       {info?.error && (
@@ -620,12 +619,30 @@ export default function SettingsPage({
             </div>
 
             <div className="workspace-field full">
-              <label htmlFor="settings-gemini-key">API Key Gemini AI (Google)</label>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <label htmlFor="settings-gemini-key">API Key Gemini AI (Google AI Studio)</label>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => void onOpenUpdateDownload('https://aistudio.google.com/apikey')}
+                >
+                  Lấy API Key miễn phí →
+                </Button>
+              </div>
               <input
                 id="settings-gemini-key"
                 type="password"
                 className="workspace-input"
-                placeholder="AIza... (hoặc dùng Đăng nhập Google ở trên)"
+                placeholder="AIza... (lấy miễn phí tại Google AI Studio)"
                 value={settings.geminiApiKey}
                 onChange={(event) =>
                   onUpdateSettings({ ...settings, geminiApiKey: event.target.value })

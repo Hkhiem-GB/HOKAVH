@@ -183,7 +183,8 @@ export async function fetchGeminiModels(apiKeyOverride?: string): Promise<AIProv
   const env = getEnvConfig();
   const apiKey = apiKeyOverride?.trim() || env.geminiApiKey;
   const googleAccount = await getGoogleAccountStatus();
-  const oauthToken = apiKey ? null : await getValidGoogleAccessToken();
+  const oauthToken =
+    !apiKey && googleAccount.hasGeminiScope ? await getValidGoogleAccessToken() : null;
 
   if (!apiKey && !oauthToken) {
     return {
@@ -191,9 +192,9 @@ export async function fetchGeminiModels(apiKeyOverride?: string): Promise<AIProv
       configured: false,
       source: 'none',
       accountLabel: googleAccount.signedIn
-        ? `${googleAccount.email} (chưa có Gemini API Key / quyền API)`
-        : 'Chưa đăng nhập Google hoặc nhập Gemini API Key',
-      tierLabel: 'Đăng nhập Google (có quyền Gemini API) hoặc nhập Gemini API Key',
+        ? `${googleAccount.email} (đã đăng nhập Google)`
+        : 'Chưa có Gemini API Key',
+      tierLabel: 'Nhập Gemini API Key (Google AI Studio) ở Cài đặt bên dưới',
       models: [],
       error: null,
     };

@@ -25,8 +25,7 @@ export type PublicGoogleAccount = {
 const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const GOOGLE_USERINFO_URL = 'https://www.googleapis.com/oauth2/v3/userinfo';
-const GEMINI_SCOPE = 'https://www.googleapis.com/auth/generative-language';
-const REQUESTED_SCOPES = ['openid', 'email', 'profile', GEMINI_SCOPE];
+const REQUESTED_SCOPES = ['openid', 'email', 'profile'];
 
 function getLocalSessionPath(): string {
   return join(app.getPath('userData'), 'google-auth-session.json');

@@ -567,7 +567,7 @@ function CreateProjectDialogContent({
                           <div className="workspace-notice warning" style={{ marginTop: 4 }}>
                             <div>
                               {form.aiProvider === 'gemini'
-                                ? 'Chưa có model Gemini khả dụng. Hãy đăng nhập Google (cấp quyền Gemini API) hoặc nhập Gemini API Key cá nhân trong Cài đặt.'
+                                ? 'Chưa có model Gemini khả dụng. Hãy lấy Gemini API Key miễn phí tại Google AI Studio rồi nhập vào Cài đặt.'
                                 : 'Chưa có model ChatGPT khả dụng. Hãy nhập API Key ChatGPT cá nhân trong Cài đặt rồi bấm Làm mới models.'}
                             </div>
                             {activeDiscovery?.error && (
