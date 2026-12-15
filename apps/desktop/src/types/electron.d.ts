@@ -99,6 +99,14 @@ declare global {
     error: string | null;
   };
 
+  type AppUpdateProgress = {
+    phase: 'downloading' | 'installing' | 'error';
+    percent: number;
+    downloadedBytes: number;
+    totalBytes: number;
+    message: string;
+  };
+
   type TranslateBatchPayload = {
     provider: 'chatgpt' | 'gemini';
     model: string;
@@ -196,6 +204,7 @@ declare global {
       checkAppUpdates: () => Promise<AppUpdateCheckResult>;
       openExternalUrl: (url: string) => Promise<void>;
       downloadAndInstallUpdate: (url: string) => Promise<{ started: boolean; filePath: string }>;
+      onUpdateProgress: (callback: (progress: AppUpdateProgress) => void) => () => void;
       selectGameDirectory: () => Promise<GameDetectionResult | null>;
       scanInstalledGames: () => Promise<ScannedGameEntry[]>;
       scanAntiCheat: (gamePath: string) => Promise<AntiCheatScanResult>;

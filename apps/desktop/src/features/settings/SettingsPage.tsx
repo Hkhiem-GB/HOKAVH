@@ -10,6 +10,7 @@ type SettingsPageProps = {
   updateCheck: AppUpdateCheckResult | null;
   isCheckingUpdates: boolean;
   isDownloadingUpdate: boolean;
+  updateProgress: AppUpdateProgress | null;
   updateError: string;
   googleAccount: PublicGoogleAccount | null;
   aiDiscovery: AllAIModelsDiscovery | null;
@@ -32,6 +33,7 @@ export default function SettingsPage({
   updateCheck,
   isCheckingUpdates,
   isDownloadingUpdate,
+  updateProgress,
   updateError,
   googleAccount,
   aiDiscovery,
@@ -270,11 +272,53 @@ export default function SettingsPage({
               </div>
             </div>
 
+            {(isDownloadingUpdate || updateProgress) && updateProgress && (
+              <div className="workspace-check-item" style={{ cursor: 'default', display: 'block' }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 8,
+                    marginBottom: 8,
+                  }}
+                >
+                  <strong>{updateProgress.message}</strong>
+                  <span className="workspace-code">
+                    {updateProgress.totalBytes > 0
+                      ? `${(updateProgress.downloadedBytes / (1024 * 1024)).toFixed(1)} / ${(updateProgress.totalBytes / (1024 * 1024)).toFixed(1)} MB (${updateProgress.percent}%)`
+                      : updateProgress.downloadedBytes > 0
+                        ? `${(updateProgress.downloadedBytes / (1024 * 1024)).toFixed(1)} MB`
+                        : `${updateProgress.percent}%`}
+                  </span>
+                </div>
+                <div
+                  style={{
+                    width: '100%',
+                    height: 8,
+                    borderRadius: 999,
+                    background: 'rgba(255, 255, 255, 0.08)',
+                    overflow: 'hidden',
+                  }}
+                >
+                  <div
+                    style={{
+                      width: `${Math.max(4, Math.min(100, updateProgress.percent))}%`,
+                      height: '100%',
+                      background: 'linear-gradient(90deg, #e5484d, #ff6b6b)',
+                      transition: 'width 150ms ease',
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
             <div className="workspace-actions-row">
               <Button
                 variant="secondary"
                 size="sm"
                 loading={isCheckingUpdates}
+                disabled={isDownloadingUpdate}
                 onClick={() => void onCheckUpdates()}
               >
                 {isCheckingUpdates ? 'Đang kiểm tra...' : 'Kiểm tra phiên bản mới'}
@@ -292,7 +336,9 @@ export default function SettingsPage({
                   }
                 >
                   {isDownloadingUpdate
-                    ? 'Đang tải & cài đặt...'
+                    ? updateProgress?.phase === 'installing'
+                      ? 'Đang cài đặt & khởi động lại...'
+                      : `Đang tải (${updateProgress?.percent ?? 0}%)...`
                     : `Cập nhật ngay (v${updateCheck.latestVersion})`}
                 </Button>
               )}

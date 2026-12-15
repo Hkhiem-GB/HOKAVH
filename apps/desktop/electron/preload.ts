@@ -34,6 +34,33 @@ const hokavhAPI = {
   ): Promise<{ started: boolean; filePath: string }> =>
     ipcRenderer.invoke('app:download-install-update', url),
 
+  onUpdateProgress: (
+    callback: (progress: {
+      phase: 'downloading' | 'installing' | 'error';
+      percent: number;
+      downloadedBytes: number;
+      totalBytes: number;
+      message: string;
+    }) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      progress: {
+        phase: 'downloading' | 'installing' | 'error';
+        percent: number;
+        downloadedBytes: number;
+        totalBytes: number;
+        message: string;
+      },
+    ) => {
+      callback(progress);
+    };
+    ipcRenderer.on('app:update-progress', listener);
+    return () => {
+      ipcRenderer.removeListener('app:update-progress', listener);
+    };
+  },
+
   selectGameDirectory: (): Promise<GameDetectionResult | null> =>
     ipcRenderer.invoke('game:select-directory'),
 

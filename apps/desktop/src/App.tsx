@@ -196,10 +196,11 @@ function App() {
   });
   const [settings, setSettings] = useState<AppSettings>(initialState.settings);
 
-  const [appVersion, setAppVersion] = useState('1.0.1');
+  const [appVersion, setAppVersion] = useState('1.0.2');
   const [updateCheck, setUpdateCheck] = useState<AppUpdateCheckResult | null>(null);
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
   const [isDownloadingUpdate, setIsDownloadingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<AppUpdateProgress | null>(null);
   const [updateError, setUpdateError] = useState('');
 
   const [envSummary, setEnvSummary] = useState<EnvSummary | null>(null);
@@ -284,6 +285,17 @@ function App() {
         setDbStatus(dbResult.status);
         setEnvSummary(summary);
 
+        void window.hokavh
+          .checkAppUpdates()
+          .then((result) => {
+            if (mounted && !result.error) {
+              setUpdateCheck(result);
+            }
+          })
+          .catch(() => {
+            // Bỏ qua lỗi kiểm tra cập nhật nền khi khởi động
+          });
+
         if (dbResult.status.connected && dbResult.snapshot) {
           const snap = dbResult.snapshot;
           const dbHasData =
@@ -320,8 +332,15 @@ function App() {
 
     void bootstrapBackend();
 
+    const unsubscribeUpdateProgress = window.hokavh?.onUpdateProgress?.((progress) => {
+      if (mounted) {
+        setUpdateProgress(progress);
+      }
+    });
+
     return () => {
       mounted = false;
+      unsubscribeUpdateProgress?.();
     };
   }, []);
 
@@ -457,15 +476,24 @@ function App() {
     setUpdateError('');
     if (/\.exe(\?|$)/i.test(url) && window.hokavh.downloadAndInstallUpdate) {
       setIsDownloadingUpdate(true);
+      setUpdateProgress({
+        phase: 'downloading',
+        percent: 0,
+        downloadedBytes: 0,
+        totalBytes: 0,
+        message: 'Đang chuẩn bị tải bản cập nhật...',
+      });
       try {
         await window.hokavh.downloadAndInstallUpdate(url);
         return;
       } catch (error) {
         const msg =
           error instanceof Error ? error.message : 'Không thể tải tự động bản cập nhật.';
+        setUpdateProgress(null);
         setUpdateError(
-          `${msg.replace(/^Error invoking remote method '[^']+':\s*/i, '').replace(/^Error:\s*/i, '')} Đang mở link tải trên trình duyệt...`,
+          `${msg.replace(/^Error invoking remote method '[^']+':\s*/i, '').replace(/^Error:\s*/i, '')} Vui lòng thử lại hoặc tải trực tiếp từ GitHub.`,
         );
+        return;
       } finally {
         setIsDownloadingUpdate(false);
       }
@@ -1429,6 +1457,7 @@ function App() {
             updateCheck={updateCheck}
             isCheckingUpdates={isCheckingUpdates}
             isDownloadingUpdate={isDownloadingUpdate}
+            updateProgress={updateProgress}
             updateError={updateError}
             googleAccount={googleAccount}
             aiDiscovery={aiDiscovery}
@@ -1509,6 +1538,27 @@ function App() {
           </div>
 
           <div className="topbar-actions">
+            {updateCheck?.hasUpdate && (
+              <button
+                type="button"
+                onClick={() => navigateTo('Cài đặt')}
+                style={{
+                  border: '1px solid rgba(229, 72, 77, 0.45)',
+                  background: 'rgba(229, 72, 77, 0.14)',
+                  color: '#ff9ca0',
+                  borderRadius: 999,
+                  padding: '4px 10px',
+                  fontSize: 12,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                {isDownloadingUpdate
+                  ? `Đang cập nhật (${updateProgress?.percent ?? 0}%)`
+                  : `Có bản mới v${updateCheck.latestVersion}`}
+              </button>
+            )}
+
             <div className="topbar-datetime">{formatHeaderDateTime(currentTime)}</div>
 
             <div className="topbar-status-row">

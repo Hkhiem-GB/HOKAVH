@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Phiên bản phát hành (ví dụ: v1.0.1)'
+        description: 'Phiên bản phát hành (ví dụ: v1.0.2)'
         required: false
-        default: 'v1.0.1'
+        default: 'v1.0.2'
 
 permissions:
   contents: write
@@ -69,5 +69,5 @@ jobs:
           name: HOKAVH ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           generate_release_notes: true
           files: |
-            apps/desktop/release/HOKAVH-Setup-*.exe
+            apps/desktop/release/HOKAVH-Installer-*.exe
             apps/desktop/release/HOKAVH-Portable-*.exe

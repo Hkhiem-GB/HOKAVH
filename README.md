@@ -10,8 +10,8 @@ Bạn không cần cài môi trường lập trình để sử dụng HOKAVH:
 
 1. Truy cập mục **[Releases](https://github.com/Hkhiem-GB/HOKAVH/releases)** ở thanh bên phải (hoặc tab Releases).
 2. Tải một trong hai tệp mới nhất:
-   - **`HOKAVH-Setup-1.0.1.exe`** — Bộ cài đặt chuẩn có tạo lối tắt ngoài màn hình.
-   - **`HOKAVH-Portable-1.0.1.exe`** — Bản chạy ngay không cần cài đặt.
+   - **`HOKAVH-Installer-1.0.2.exe`** — Bộ cài đặt chuẩn có tạo lối tắt ngoài màn hình.
+   - **`HOKAVH-Portable-1.0.2.exe`** — Bản chạy ngay không cần cài đặt.
 3. Mở ứng dụng, thêm thư mục game của bạn (Steam, Epic Games, Xbox hoặc bản rời) rồi bấm **Bắt đầu** ở mục **Dự án Việt hóa**.
 
 > [!NOTE]

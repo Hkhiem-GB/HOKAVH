@@ -304,6 +304,11 @@ export function registerGameHandlers(getMainWindow: () => BrowserWindow | null):
   );
 
   ipcMain.handle('app:download-install-update', async (_event, url: string) =>
-    downloadAndInstallUpdate(url),
+    downloadAndInstallUpdate(url, (progress) => {
+      const win = getMainWindow();
+      if (win && !win.isDestroyed()) {
+        win.webContents.send('app:update-progress', progress);
+      }
+    }),
   );
 }
