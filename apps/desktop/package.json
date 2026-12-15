@@ -16,6 +16,7 @@
     "appId": "com.hokavh.desktop",
     "productName": "HOKAVH",
     "directories": {
+      "buildResources": "build",
       "output": "release"
     },
     "files": [
@@ -30,6 +31,7 @@
       }
     ],
     "win": {
+      "icon": "build/icon.ico",
       "target": [
         {
           "target": "nsis",
@@ -48,6 +50,9 @@
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeaderIcon": "build/icon.ico",
       "artifactName": "HOKAVH-Setup-${version}.${ext}"
     },
     "portable": {

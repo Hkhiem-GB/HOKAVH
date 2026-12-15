@@ -1427,7 +1427,7 @@ function App() {
           aria-label={collapsed ? 'Mở rộng thanh bên' : 'Thu gọn thanh bên'}
           aria-expanded={!collapsed}
         >
-          <img className="brand-logo" src="/images/hokavh-logo.png" alt="" />
+          <img className="brand-logo" src="./images/hokavh-logo.png" alt="" />
 
           {!collapsed && (
             <div className="brand-name">

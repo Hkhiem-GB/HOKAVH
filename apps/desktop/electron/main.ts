@@ -12,9 +12,21 @@ const currentDir = dirname(fileURLToPath(import.meta.url));
 
 let mainWindow: BrowserWindow | null = null;
 
+function resolveAppIconPath(): string | undefined {
+  const appPath = app.getAppPath();
+  const candidates = [
+    join(currentDir, '../renderer/images/hokavh-logo.png'),
+    join(appPath, 'public/images/hokavh-logo.png'),
+    join(appPath, 'build/icon.ico'),
+    join(currentDir, '../../build/icon.ico'),
+  ];
+  return candidates.find((p) => existsSync(p));
+}
+
 function createWindow(): void {
   Menu.setApplicationMenu(null);
   const preloadPath = join(currentDir, '../preload/index.cjs');
+  const windowIconPath = resolveAppIconPath();
 
   console.log('[HOKAVH] Main directory:', currentDir);
   console.log('[HOKAVH] Preload path:', preloadPath);
@@ -28,6 +40,7 @@ function createWindow(): void {
     show: false,
     backgroundColor: '#111318',
     title: 'HOKAVH Game Localization Toolkit',
+    icon: windowIconPath,
     webPreferences: {
       preload: preloadPath,
       contextIsolation: true,
