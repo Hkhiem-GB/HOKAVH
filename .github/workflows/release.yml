@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Phiên bản phát hành (ví dụ: v1.2.4)'
+        description: 'Phiên bản phát hành (ví dụ: v1.2.5)'
         required: false
-        default: 'v1.2.4'
+        default: 'v1.2.5'
 
 permissions:
   contents: write
@@ -25,11 +25,16 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build Overlay DLL
-        working-directory: packages/overlay-dll
+      - name: Build Overlay DLL & Oodle Helper
         run: |
+          Push-Location packages/overlay-dll
           cargo build --release --locked
           Copy-Item "target/release/hokavh_overlay.dll" "../../resources/overlay/hokavh_overlay.dll" -Force
+          Pop-Location
+          Push-Location packages/oodle-cli
+          cargo build --release --locked
+          Copy-Item "target/release/hokavh_oodle.exe" "../../resources/overlay/hokavh_oodle.exe" -Force
+          Pop-Location
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4

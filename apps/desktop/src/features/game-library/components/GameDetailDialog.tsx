@@ -1,37 +1,28 @@
 import { useEffect, useState } from 'react';
 import { Badge, Button, ConfirmDialog } from '../../../components/ui';
 import { PLATFORM_GUIDES } from '../../../data/translation-styles';
-import type { Game, LocalizationProject } from '../../../types/workspace';
+import type { BuiltPackageRecord, Game, LocalizationProject } from '../../../types/workspace';
+import { resolveGameWorkflowState } from '../../../utils/workflow-status';
 
 type GameDetailDialogProps = {
   game: Game | null;
   linkedProjects?: LocalizationProject[];
+  builtPackages?: BuiltPackageRecord[];
   onClose: () => void;
   onRemove: (id: string) => void;
   onCreateProject?: (game: Game) => void;
 };
 
-const statusConfig = {
-  translated: {
-    label: 'Đã hoàn thành',
-    variant: 'success' as const,
-    description: 'Bản Việt hóa đã hoàn thành hoặc đã cài đặt vào game.',
-  },
-  'in-progress': {
-    label: 'Đang thực hiện',
-    variant: 'warning' as const,
-    description: 'Game đang có tiến trình Việt hóa.',
-  },
-  'not-started': {
-    label: 'Chưa Việt hóa',
-    variant: 'default' as const,
-    description: 'Chưa có tiến trình Việt hóa cho game này.',
-  },
+const statusDescriptionMap = {
+  translated: 'Bản Việt hóa đã cài đặt vào game.',
+  'in-progress': 'Game đang trong quy trình trích xuất, dịch hoặc đóng gói.',
+  'not-started': 'Chưa có tiến trình Việt hóa cho game này.',
 };
 
 export default function GameDetailDialog({
   game,
   linkedProjects = [],
+  builtPackages = [],
   onClose,
   onRemove,
   onCreateProject,
@@ -72,7 +63,12 @@ export default function GameDetailDialog({
   const liveAntiCheat =
     scannedAntiCheat?.path === game.path ? scannedAntiCheat.result : game.antiCheat;
 
-  const status = statusConfig[game.status];
+  const liveState = resolveGameWorkflowState(game, linkedProjects, builtPackages);
+  const status = {
+    label: liveState.label,
+    variant: liveState.variant,
+    description: statusDescriptionMap[game.status],
+  };
   const platform = game.platform ?? 'Bản rời (DRM-Free)';
   const platformGuide = PLATFORM_GUIDES[platform];
 

@@ -363,6 +363,98 @@
     color: var(--text-secondary);
 }
 
+.project-workflow-steps {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 6px;
+}
+
+@media (max-width: 980px) {
+    .project-workflow-steps {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+.project-workflow-step {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    padding: 6px 8px;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 7px;
+    background: rgba(255, 255, 255, 0.015);
+}
+
+.project-workflow-step.is-done {
+    border-color: rgba(80, 197, 138, 0.28);
+    background: rgba(80, 197, 138, 0.06);
+}
+
+.project-workflow-step.is-current {
+    border-color: rgba(234, 191, 112, 0.42);
+    background: rgba(234, 191, 112, 0.08);
+}
+
+.project-workflow-step.is-waiting {
+    opacity: 0.78;
+}
+
+.project-workflow-step-index {
+    display: inline-grid;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    flex-shrink: 0;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 700;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-secondary);
+}
+
+.project-workflow-step.is-done .project-workflow-step-index {
+    background: rgba(80, 197, 138, 0.2);
+    color: #7ee0ae;
+}
+
+.project-workflow-step.is-current .project-workflow-step-index {
+    background: rgba(234, 191, 112, 0.22);
+    color: #f3cf88;
+}
+
+.project-workflow-step-body {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    gap: 1px;
+}
+
+.project-workflow-step-body strong {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.project-workflow-step-body small {
+    font-size: 9.5px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.project-workflow-step.is-done .project-workflow-step-body small {
+    color: #7ee0ae;
+}
+
+.project-workflow-step.is-current .project-workflow-step-body small {
+    color: #f3cf88;
+}
+
 .project-pipeline-note {
     padding: 8px 11px;
     border: 1px solid var(--border);

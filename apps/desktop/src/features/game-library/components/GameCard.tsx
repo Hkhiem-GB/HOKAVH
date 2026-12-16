@@ -1,34 +1,31 @@
 import { Badge, Button, Card } from '../../../components/ui';
-import type { Game, GamePlatform, GameStatus } from '../../../types/workspace';
+import type {
+  BuiltPackageRecord,
+  Game,
+  GamePlatform,
+  GameStatus,
+  LocalizationProject,
+} from '../../../types/workspace';
+import { resolveGameWorkflowState } from '../../../utils/workflow-status';
 
 export type { Game, GamePlatform, GameStatus };
 
 type GameCardProps = {
   game: Game;
+  projects?: LocalizationProject[];
+  builtPackages?: BuiltPackageRecord[];
   onView: (game: Game) => void;
   onRemove?: (id: string) => void;
 };
 
-const statusConfig: Record<
-  GameStatus,
-  { label: string; variant: 'success' | 'warning' | 'default' }
-> = {
-  translated: {
-    label: 'Đã hoàn thành',
-    variant: 'success',
-  },
-  'in-progress': {
-    label: 'Đang thực hiện',
-    variant: 'warning',
-  },
-  'not-started': {
-    label: 'Chưa Việt hóa',
-    variant: 'default',
-  },
-};
-
-export default function GameCard({ game, onView, onRemove }: GameCardProps) {
-  const status = statusConfig[game.status];
+export default function GameCard({
+  game,
+  projects = [],
+  builtPackages = [],
+  onView,
+  onRemove,
+}: GameCardProps) {
+  const status = resolveGameWorkflowState(game, projects, builtPackages);
 
   return (
     <Card padding="none" className="game-card">

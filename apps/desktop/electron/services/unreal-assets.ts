@@ -1,7 +1,10 @@
+import { app } from 'electron';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { open, readdir, readFile, stat } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { gunzipSync, inflateSync } from 'node:zlib';
 
 const LOCRES_MAGIC = Buffer.from([
@@ -896,6 +899,88 @@ export async function readUnrealPakIndex(pakPath: string): Promise<PakScanResult
   }
 }
 
+function resolveOodleCliPath(): string | null {
+  let appPath: string;
+  try {
+    appPath = app.getAppPath();
+  } catch {
+    appPath = '';
+  }
+  const moduleDir = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    join(process.resourcesPath ?? '', 'overlay', 'hokavh_oodle.exe'),
+    ...(appPath
+      ? [
+          join(appPath, '..', '..', 'resources', 'overlay', 'hokavh_oodle.exe'),
+          join(appPath, 'resources', 'overlay', 'hokavh_oodle.exe'),
+        ]
+      : []),
+    join(process.cwd(), '..', '..', 'resources', 'overlay', 'hokavh_oodle.exe'),
+    join(process.cwd(), 'resources', 'overlay', 'hokavh_oodle.exe'),
+    join(moduleDir, '..', '..', '..', '..', 'resources', 'overlay', 'hokavh_oodle.exe'),
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+async function decompressOodleBlocks(
+  blocks: Array<{ comp: Buffer; uncompLen: number }>,
+): Promise<Buffer> {
+  const exePath = resolveOodleCliPath();
+  if (!exePath) {
+    throw new Error(
+      'Chưa tìm thấy bộ giải nén Oodle tích hợp (hokavh_oodle.exe). Hãy cập nhật hoặc cài lại bản HOKAVH mới nhất.',
+    );
+  }
+
+  const reqParts: Buffer[] = [];
+  for (const block of blocks) {
+    const hdr = Buffer.alloc(8);
+    hdr.writeUInt32LE(block.comp.length, 0);
+    hdr.writeUInt32LE(block.uncompLen, 4);
+    reqParts.push(hdr, block.comp);
+  }
+  const inputBuf = Buffer.concat(reqParts);
+
+  const outBuf = await new Promise<Buffer>((resolve, reject) => {
+    const child = spawn(exePath, [], { windowsHide: true });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+
+    child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
+    child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
+    child.on('error', (err) => reject(err));
+    child.on('close', (code) => {
+      if (code !== 0) {
+        const errMsg = Buffer.concat(stderrChunks).toString('utf8').trim();
+        reject(new Error(errMsg || `hokavh_oodle thoát với mã ${code ?? 'unknown'}.`));
+        return;
+      }
+      resolve(Buffer.concat(stdoutChunks));
+    });
+
+    child.stdin.end(inputBuf);
+  });
+
+  const plainParts: Buffer[] = [];
+  let off = 0;
+  while (off + 4 <= outBuf.length) {
+    const len = outBuf.readUInt32LE(off);
+    off += 4;
+    if (off + len > outBuf.length) {
+      throw new Error('Dữ liệu đầu ra từ bộ giải nén Oodle không hợp lệ.');
+    }
+    plainParts.push(outBuf.subarray(off, off + len));
+    off += len;
+  }
+  return Buffer.concat(plainParts);
+}
+
 export async function extractUnrealPakEntryData(
   pakPath: string,
   entry: PakArchiveEntry,
@@ -914,16 +999,40 @@ export async function extractUnrealPakEntryData(
       return out;
     }
 
-    if (entry.compressionMethod !== 'Zlib' && entry.compressionMethod !== 'Gzip') {
+    const isOodle = /oodle/i.test(entry.compressionMethod);
+    const isZlib = entry.compressionMethod === 'Zlib' || entry.compressionMethod === 'Gzip';
+    if (!isOodle && !isZlib) {
       throw new Error(`Thuật toán nén "${entry.compressionMethod}" chưa được hỗ trợ trực tiếp.`);
     }
 
-    const decompressedChunks: Buffer[] = [];
     const blocksToRead =
       entry.blocks.length > 0
         ? entry.blocks
         : [{ start: entry.inlineHeaderSize, end: entry.inlineHeaderSize + entry.size }];
 
+    if (isOodle) {
+      const blockSize = entry.compressionBlockSize || 65536;
+      let remaining = entry.uncompressedSize;
+      const oodleBlocks: Array<{ comp: Buffer; uncompLen: number }> = [];
+
+      for (const block of blocksToRead) {
+        const compLen = block.end - block.start;
+        if (compLen <= 0) continue;
+        const compBuf = Buffer.alloc(compLen);
+        const absBlockStart = entry.blocksAreRelative ? entry.offset + block.start : block.start;
+        await handle.read(compBuf, 0, compLen, absBlockStart);
+        const uncompLen = Math.min(blockSize, Math.max(0, remaining));
+        remaining -= uncompLen;
+        oodleBlocks.push({ comp: compBuf, uncompLen: uncompLen || entry.uncompressedSize });
+      }
+
+      const joined = await decompressOodleBlocks(oodleBlocks);
+      return joined.length > entry.uncompressedSize
+        ? joined.subarray(0, entry.uncompressedSize)
+        : joined;
+    }
+
+    const decompressedChunks: Buffer[] = [];
     for (const block of blocksToRead) {
       const compLen = block.end - block.start;
       if (compLen <= 0) continue;

@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Button, ConfirmDialog, PageHeader } from '../../components/ui';
-import type { Game, LocalizationProject } from '../../types/workspace';
+import type { BuiltPackageRecord, Game, LocalizationProject } from '../../types/workspace';
 import GameCard from './components/GameCard';
 import GameFilters, { type GameFilter } from './components/GameFilters';
 import AddGameDialog from './components/AddGameDialog';
@@ -10,6 +10,7 @@ import './GameLibraryPage.css';
 type GameLibraryPageProps = {
   games?: Game[];
   projects?: LocalizationProject[];
+  builtPackages?: BuiltPackageRecord[];
   onAddGame?: (gameData: Omit<Game, 'id'>) => void;
   onAddMultipleGames?: (gamesData: Array<Omit<Game, 'id'>>) => number;
   onRemoveGame?: (id: string) => void;
@@ -19,6 +20,7 @@ type GameLibraryPageProps = {
 export default function GameLibraryPage({
   games: controlledGames,
   projects = [],
+  builtPackages = [],
   onAddGame: onControlledAddGame,
   onAddMultipleGames,
   onRemoveGame: onControlledRemoveGame,
@@ -182,6 +184,8 @@ export default function GameLibraryPage({
             <GameCard
               key={game.id}
               game={game}
+              projects={projects}
+              builtPackages={builtPackages}
               onView={setSelectedGame}
               onRemove={handleRemoveGame}
             />
@@ -235,6 +239,7 @@ export default function GameLibraryPage({
       <GameDetailDialog
         game={selectedGame}
         linkedProjects={linkedProjects}
+        builtPackages={builtPackages}
         onClose={() => setSelectedGame(null)}
         onRemove={handleRemoveFromDetail}
         onCreateProject={onCreateProjectForGame}

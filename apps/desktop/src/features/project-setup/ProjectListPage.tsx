@@ -1,17 +1,28 @@
 import { useMemo, useState } from 'react';
 import { Button, Card, ConfirmDialog, PageHeader } from '../../components/ui';
-import type { Game, LocalizationProject, ProjectStatus } from '../../types/workspace';
+import type {
+  BuiltPackageRecord,
+  Game,
+  LocalizationProject,
+  ProjectStatus,
+} from '../../types/workspace';
+import { resolveProjectWorkflowState } from '../../utils/workflow-status';
 import ProjectCard from './components/ProjectCard';
 import ProjectFilters from './components/ProjectFilters';
 import CreateProjectDialog from './components/CreateProjectDialog';
 import './ProjectListPage.css';
 
 export type { LocalizationProject, ProjectStatus };
-export type ProjectFilter = 'all' | ProjectStatus;
+export type ProjectFilter =
+  | 'all'
+  | ProjectStatus
+  | 'waiting-package'
+  | 'waiting-install';
 
 type ProjectListPageProps = {
   games?: Game[];
   projects?: LocalizationProject[];
+  builtPackages?: BuiltPackageRecord[];
   preselectedGameId?: string;
   defaultProfile?: string;
   aiDiscovery?: AllAIModelsDiscovery | null;
@@ -44,12 +55,14 @@ type ProjectListPageProps = {
   onStopAutoPipeline?: (projectId: string) => void;
   onOpenEditor?: (projectId: string) => void;
   onGoToPackaging?: (projectId: string) => void;
+  onGoToInstaller?: (projectId: string) => void;
   onGoToGameLibrary?: () => void;
 };
 
 export default function ProjectListPage({
   games = [],
   projects: controlledProjects,
+  builtPackages = [],
   preselectedGameId = '',
   defaultProfile = 'Tự nhiên',
   aiDiscovery = null,
@@ -65,6 +78,7 @@ export default function ProjectListPage({
   onStopAutoPipeline,
   onOpenEditor,
   onGoToPackaging,
+  onGoToInstaller,
   onGoToGameLibrary,
 }: ProjectListPageProps) {
   const [localProjects, setLocalProjects] = useState<LocalizationProject[]>([]);
@@ -89,19 +103,31 @@ export default function ProjectListPage({
         (project.aiProvider ?? '').toLowerCase().includes(keyword) ||
         (project.aiModel ?? '').toLowerCase().includes(keyword);
 
-      const matchesFilter = filter === 'all' || project.status === filter;
-
-      return matchesSearch && matchesFilter;
+      if (!matchesSearch) return false;
+      if (filter === 'all') return true;
+      const wf = resolveProjectWorkflowState(project, games, builtPackages);
+      if (filter === 'not-started') return wf.currentStepIndex === 0;
+      if (filter === 'in-progress') return wf.currentStepIndex === 1 && project.status !== 'paused';
+      if (filter === 'waiting-package') return wf.currentStepIndex === 2;
+      if (filter === 'waiting-install') return wf.currentStepIndex === 3;
+      if (filter === 'completed') return wf.isInstalled;
+      if (filter === 'paused') return project.status === 'paused';
+      return project.status === filter;
     });
-  }, [projects, search, filter]);
+  }, [projects, games, builtPackages, search, filter]);
 
   const stats = useMemo(
     () => ({
       total: projects.length,
-      inProgress: projects.filter((project) => project.status === 'in-progress').length,
-      completed: projects.filter((project) => project.status === 'completed').length,
+      inProgress: projects.filter((project) => {
+        const wf = resolveProjectWorkflowState(project, games, builtPackages);
+        return !wf.isInstalled && wf.currentStepIndex >= 1;
+      }).length,
+      completed: projects.filter(
+        (project) => resolveProjectWorkflowState(project, games, builtPackages).isInstalled,
+      ).length,
     }),
-    [projects],
+    [projects, games, builtPackages],
   );
 
   const handleCreateProject = (
@@ -243,12 +269,15 @@ export default function ProjectListPage({
               <ProjectCard
                 key={project.id}
                 project={project}
+                games={games}
+                builtPackages={builtPackages}
                 nowMs={nowMs}
                 onStartAuto={onStartAutoPipeline}
                 onStopAuto={onStopAutoPipeline}
                 onEditProject={(proj) => setEditingProject(proj)}
                 onOpenEditor={onOpenEditor}
                 onGoToPackaging={onGoToPackaging}
+                onGoToInstaller={onGoToInstaller}
                 onDelete={handleDeleteProject}
               />
             ))}

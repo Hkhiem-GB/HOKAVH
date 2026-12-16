@@ -1,45 +1,20 @@
 import { Badge, Button, Card } from '../../../components/ui';
 import { AI_PROVIDERS } from '../../../data/translation-styles';
-import type { AutoPipelineStage, LocalizationProject, ProjectStatus } from '../../../types/workspace';
+import type { BuiltPackageRecord, Game, LocalizationProject } from '../../../types/workspace';
+import { resolveProjectWorkflowState } from '../../../utils/workflow-status';
 
 type ProjectCardProps = {
   project: LocalizationProject;
+  games?: Game[];
+  builtPackages?: BuiltPackageRecord[];
   nowMs?: number;
   onStartAuto?: (projectId: string) => void;
   onStopAuto?: (projectId: string) => void;
   onEditProject?: (project: LocalizationProject) => void;
   onOpenEditor?: (projectId: string) => void;
   onGoToPackaging?: (projectId: string) => void;
+  onGoToInstaller?: (projectId: string) => void;
   onDelete: (id: string) => void;
-};
-
-const statusConfig: Record<
-  ProjectStatus,
-  { label: string; variant: 'default' | 'info' | 'success' | 'warning' }
-> = {
-  'not-started': {
-    label: 'Chưa Việt hóa',
-    variant: 'default',
-  },
-  'in-progress': {
-    label: 'Đang thực hiện',
-    variant: 'info',
-  },
-  completed: {
-    label: 'Hoàn thành',
-    variant: 'success',
-  },
-  paused: {
-    label: 'Tạm dừng',
-    variant: 'warning',
-  },
-};
-
-const stageLabelMap: Partial<Record<AutoPipelineStage, string>> = {
-  extracting: 'Đang trích xuất dữ liệu...',
-  translating: 'Đang tự động dịch AI...',
-  packaging: 'Đang đóng gói bản Việt hóa...',
-  installing: 'Đang cài vào game...',
 };
 
 function formatDateTime24(iso?: string): string {
@@ -69,12 +44,15 @@ function formatRemainingEta(estimatedIso?: string, nowMs?: number): string {
 
 export default function ProjectCard({
   project,
+  games = [],
+  builtPackages = [],
   nowMs,
   onStartAuto,
   onStopAuto,
   onEditProject,
   onOpenEditor,
   onGoToPackaging,
+  onGoToInstaller,
   onDelete,
 }: ProjectCardProps) {
   const progress =
@@ -88,14 +66,8 @@ export default function ProjectCard({
     project.pipelineStage === 'packaging' ||
     project.pipelineStage === 'installing';
 
-  const isFullyTranslated =
-    project.totalLines > 0 && project.translatedLines >= project.totalLines;
-
-  const status = statusConfig[project.status];
-  const stageBadgeLabel =
-    isRunningPipeline && project.pipelineStage
-      ? stageLabelMap[project.pipelineStage] ?? status.label
-      : status.label;
+  const workflow = resolveProjectWorkflowState(project, games, builtPackages);
+  const isFullyTranslated = workflow.isFullyTranslated;
 
   const providerName =
     AI_PROVIDERS.find((p) => p.id === project.aiProvider)?.name ?? project.aiProvider;
@@ -108,15 +80,17 @@ export default function ProjectCard({
   const remainingLines = Math.max(0, project.totalLines - project.translatedLines);
 
   let etaLabel: string;
-  if (project.status === 'completed' && project.completedAt) {
+  if (workflow.isInstalled && project.completedAt) {
     etaLabel = formatDateTime24(project.completedAt);
+  } else if (workflow.hasBuiltPackage) {
+    etaLabel = 'Đang chờ cài Việt hóa';
+  } else if (isFullyTranslated) {
+    etaLabel = 'Đang chờ đóng gói';
   } else if (project.estimatedFinishAt) {
     const remainingText = formatRemainingEta(project.estimatedFinishAt, nowMs);
     etaLabel = `${formatDateTime24(project.estimatedFinishAt)}${remainingText ? ` (${remainingText})` : ''}`;
   } else if (project.translationMode === 'ai') {
-    if (isFullyTranslated) {
-      etaLabel = 'Sẵn sàng đóng gói (~5 giây)';
-    } else if (remainingLines > 0) {
+    if (remainingLines > 0) {
       const approxSec = Math.max(5, Math.round(remainingLines * 0.2));
       const approxMins = Math.floor(approxSec / 60);
       etaLabel =
@@ -131,7 +105,7 @@ export default function ProjectCard({
   }
 
   const startButtonLabel =
-    project.status === 'not-started'
+    project.status === 'not-started' && !workflow.hasExtracted
       ? 'Bắt đầu'
       : isFullyTranslated || project.status === 'completed'
         ? 'Dịch lại / Bổ sung'
@@ -172,8 +146,8 @@ export default function ProjectCard({
           <div className="project-card-title">
             <div className="project-card-title-row">
               <h3 title={project.name}>{project.name}</h3>
-              <Badge variant={isRunningPipeline ? 'info' : status.variant} dot>
-                {stageBadgeLabel}
+              <Badge variant={isRunningPipeline ? 'info' : workflow.badgeVariant} dot>
+                {workflow.badgeLabel}
               </Badge>
             </div>
             <p>
@@ -195,9 +169,15 @@ export default function ProjectCard({
               )
             )}
 
-            {(project.status === 'completed' || isFullyTranslated) && onGoToPackaging && (
+            {isFullyTranslated && !workflow.hasBuiltPackage && onGoToPackaging && (
               <Button variant="primary" size="sm" onClick={() => onGoToPackaging(project.id)}>
-                Đóng gói & Cài đặt
+                Đóng gói ngay
+              </Button>
+            )}
+
+            {workflow.hasBuiltPackage && !workflow.isInstalled && onGoToInstaller && (
+              <Button variant="primary" size="sm" onClick={() => onGoToInstaller(project.id)}>
+                Cài Việt hóa
               </Button>
             )}
 
@@ -267,6 +247,20 @@ export default function ProjectCard({
           </div>
         </div>
 
+        <div className="project-workflow-steps" aria-label="Trạng thái từng bước">
+          {workflow.steps.map((step, index) => (
+            <div key={step.key} className={`project-workflow-step is-${step.state}`}>
+              <span className="project-workflow-step-index">
+                {step.state === 'done' ? '✓' : index + 1}
+              </span>
+              <div className="project-workflow-step-body">
+                <strong>{step.title}</strong>
+                <small>{step.statusText}</small>
+              </div>
+            </div>
+          ))}
+        </div>
+
         {project.pipelineNote && (
           <div
             className={`project-pipeline-note ${
@@ -288,7 +282,7 @@ export default function ProjectCard({
             <strong>{startLabel}</strong>
           </div>
           <div className="project-timing-pill">
-            <span>{project.status === 'completed' ? 'Hoàn thành:' : 'Dự kiến xong:'}</span>
+            <span>{workflow.isInstalled ? 'Hoàn thành:' : 'Trạng thái tiếp theo:'}</span>
             <strong>{etaLabel}</strong>
           </div>
           <div className="project-timing-pill project-timing-updated">

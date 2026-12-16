@@ -1,0 +1,15 @@
+[package]
+name = "hokavh_oodle"
+version = "1.0.0"
+edition = "2024"
+
+[dependencies]
+bytemuck = "1.19.0"
+bytes = "1.8.0"
+log = "0.4.22"
+wide = "0.7.28"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

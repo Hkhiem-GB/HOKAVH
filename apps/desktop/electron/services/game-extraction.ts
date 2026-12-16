@@ -1593,7 +1593,12 @@ async function extractUnrealEngineText(
     );
 
     const preferredPakLocres = locresEntries.filter((e) => isPreferredEnglishLocresPath(e.path));
-    const chosenLocres = preferredPakLocres.length > 0 ? preferredPakLocres : locresEntries;
+    const candidateLocres = preferredPakLocres.length > 0 ? preferredPakLocres : locresEntries;
+    const gameLocres = candidateLocres.filter((e) => {
+      const lower = e.path.toLowerCase();
+      return !lower.startsWith('engine/') && !lower.includes('/engine/');
+    });
+    const chosenLocres = gameLocres.length > 0 ? gameLocres : candidateLocres;
 
     for (const pakEntry of chosenLocres) {
       try {
@@ -1664,7 +1669,8 @@ async function extractUnrealEngineText(
           isTranslatableUassetPath(e.path) &&
           (e.compressionMethod === 'None' ||
             e.compressionMethod === 'Zlib' ||
-            e.compressionMethod === 'Gzip'),
+            e.compressionMethod === 'Gzip' ||
+            /oodle/i.test(e.compressionMethod)),
       );
 
       for (const pakEntry of assetEntries) {

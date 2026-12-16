@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Badge, Button, Card, PageHeader, Select } from '../../components/ui';
 import { PLATFORM_GUIDES } from '../../data/translation-styles';
 import type { BuiltPackageRecord, Game, LocalizationProject } from '../../types/workspace';
+import { resolveGameWorkflowState } from '../../utils/workflow-status';
 
 type InstallerPageProps = {
   games: Game[];
@@ -259,13 +260,10 @@ export default function InstallerPage({
 
               <div className="workspace-field">
                 <label>Trạng thái hiện tại</label>
-                <Badge variant={selectedGame.status === 'translated' ? 'success' : 'warning'}>
-                  {selectedGame.status === 'translated'
-                    ? 'Đã cài bản Việt hóa'
-                    : selectedGame.status === 'in-progress'
-                      ? 'Đang Việt hóa'
-                      : 'Chưa cài bản Việt hóa'}
-                </Badge>
+                {(() => {
+                  const gameState = resolveGameWorkflowState(selectedGame, projects, builtPackages);
+                  return <Badge variant={gameState.variant}>{gameState.label}</Badge>;
+                })()}
               </div>
 
               <div className="workspace-field full">

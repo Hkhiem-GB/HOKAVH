@@ -7,6 +7,7 @@ import {
   buildTranslationPlan,
   chunkTranslationEntries,
 } from './utils/translation-memory';
+import { resolveProjectWorkflowState } from './utils/workflow-status';
 import GameLibraryPage from './features/game-library/GameLibraryPage';
 import ProjectListPage from './features/project-setup/ProjectListPage';
 import ExtractionPage from './features/extraction/ExtractionPage';
@@ -200,7 +201,7 @@ function App() {
   });
   const [settings, setSettings] = useState<AppSettings>(initialState.settings);
 
-  const [appVersion, setAppVersion] = useState('1.2.4');
+  const [appVersion, setAppVersion] = useState('1.2.5');
   const [updateCheck, setUpdateCheck] = useState<AppUpdateCheckResult | null>(null);
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
   const [isDownloadingUpdate, setIsDownloadingUpdate] = useState(false);
@@ -960,8 +961,8 @@ function App() {
         estimatedFinishAt: remainingAfterAll === 0 ? finishedIso : undefined,
         pipelineNote:
           remainingAfterAll === 0
-            ? `Hoàn tất trích xuất & dịch ${finalTranslatedCount}/${workingEntries.length} dòng! Hãy chuyển sang "Xem / Sửa chữ" để rà soát hoặc "Đóng gói & Kiểm tra" để tự đóng gói và cài đặt vào game.`
-            : `Đã dịch ${finalTranslatedCount}/${workingEntries.length} dòng (còn ${remainingAfterAll} dòng chưa dịch). Hãy bấm "Tiếp tục" hoặc mở "Xem / Sửa chữ" để hoàn tất trước khi tự đóng gói.`,
+            ? `Đã trích xuất & dịch xong ${finalTranslatedCount}/${workingEntries.length} dòng! Trạng thái hiện tại: Đang chờ đóng gói — hãy chuyển sang "Xem / Sửa chữ" để rà soát hoặc bấm "Đóng gói ngay".`
+            : `Đã dịch ${finalTranslatedCount}/${workingEntries.length} dòng (còn ${remainingAfterAll} dòng chưa dịch). Hãy bấm "Tiếp tục" hoặc mở "Xem / Sửa chữ" để hoàn tất trước khi đóng gói.`,
       });
     } catch (error) {
       const rawMsg =
@@ -1187,6 +1188,19 @@ function App() {
       pkg,
       ...current.filter((item) => item.packageId !== pkg.packageId),
     ]);
+    setProjects((current) =>
+      current.map((project) =>
+        project.id === pkg.projectId
+          ? {
+              ...project,
+              pipelineStage: 'idle',
+              pipelineNote:
+                'Đã đóng gói bản Việt hóa xong! Đang chờ chuyển sang mục "Cài đặt bản Việt hóa" để cài vào game.',
+              updatedAt: new Date().toISOString(),
+            }
+          : project,
+      ),
+    );
   };
 
   const handleImportShareablePackage = async (): Promise<BuiltPackageRecord | null> => {
@@ -1259,6 +1273,21 @@ function App() {
     setGames((current) =>
       current.map((item) => (item.id === gameId ? { ...item, status: 'translated' } : item)),
     );
+    setProjects((current) =>
+      current.map((project) =>
+        project.game.id === gameId
+          ? {
+              ...project,
+              status: 'completed',
+              pipelineStage: 'done',
+              completedAt: project.completedAt || new Date().toISOString(),
+              pipelineNote: 'Đã cài bản Việt hóa vào game thành công!',
+              game: { ...project.game, status: 'translated' },
+              updatedAt: new Date().toISOString(),
+            }
+          : project,
+      ),
+    );
 
     return res.message;
   };
@@ -1275,6 +1304,20 @@ function App() {
 
     setGames((current) =>
       current.map((item) => (item.id === gameId ? { ...item, status: 'not-started' } : item)),
+    );
+    setProjects((current) =>
+      current.map((project) =>
+        project.game.id === gameId
+          ? {
+              ...project,
+              pipelineStage: 'idle',
+              pipelineNote:
+                'Đã gỡ bản Việt hóa khỏi game. Gói đóng gói vẫn sẵn sàng — đang chờ cài lại nếu cần.',
+              game: { ...project.game, status: 'not-started' },
+              updatedAt: new Date().toISOString(),
+            }
+          : project,
+      ),
     );
 
     return `Đã gỡ bản Việt hóa cho "${game.name}" (${res.removedFilesCount} tệp đã dọn/khôi phục).`;
@@ -1316,6 +1359,7 @@ function App() {
           <DashboardPage
             games={games}
             projects={projects}
+            builtPackages={builtPackages}
             onNavigate={navigateTo}
             onOpenProjectEditor={(projectId) => {
               setActiveProjectId(projectId);
@@ -1328,6 +1372,7 @@ function App() {
           <GameLibraryPage
             games={games}
             projects={projects}
+            builtPackages={builtPackages}
             onAddGame={handleAddGame}
             onAddMultipleGames={handleAddMultipleGames}
             onRemoveGame={handleRemoveGame}
@@ -1342,6 +1387,7 @@ function App() {
           <ProjectListPage
             games={games}
             projects={projects}
+            builtPackages={builtPackages}
             preselectedGameId={preselectedGameForProject}
             defaultProfile={settings.defaultProfile}
             aiDiscovery={aiDiscovery}
@@ -1363,6 +1409,7 @@ function App() {
               setActiveProjectId(projectId);
               navigateTo('Đóng gói & Kiểm tra');
             }}
+            onGoToInstaller={() => navigateTo('Cài đặt bản Việt hóa')}
             onGoToGameLibrary={() => navigateTo('Thư viện game')}
           />
         );
@@ -1605,11 +1652,13 @@ function App() {
 function DashboardPage({
   games,
   projects,
+  builtPackages,
   onNavigate,
   onOpenProjectEditor,
 }: {
   games: Game[];
   projects: LocalizationProject[];
+  builtPackages: BuiltPackageRecord[];
   onNavigate: (page: string) => void;
   onOpenProjectEditor: (projectId: string) => void;
 }) {
@@ -1681,6 +1730,7 @@ function DashboardPage({
                   project.totalLines > 0
                     ? Math.round((project.translatedLines / project.totalLines) * 100)
                     : 0;
+                const wf = resolveProjectWorkflowState(project, games, builtPackages);
                 return (
                   <button
                     key={project.id}
@@ -1696,7 +1746,7 @@ function DashboardPage({
                         · {progress}%
                       </small>
                     </span>
-                    <Badge variant="info">{project.profile}</Badge>
+                    <Badge variant={wf.badgeVariant}>{wf.badgeLabel}</Badge>
                     <span className="quick-link-arrow">→</span>
                   </button>
                 );
