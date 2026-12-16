@@ -123,6 +123,7 @@ declare global {
       source: string;
       context: string;
       file: string;
+      draftTarget?: string;
     }>;
     glossary: Array<{
       source: string;

@@ -31,11 +31,47 @@ export type ExtractGameTextResult = {
 // Chỉ giới hạn kích thước mỗi tệp đơn lẻ (16 MB) để tránh đọc nhầm file asset nhị phân khổng lồ
 const MAX_SINGLE_FILE_BYTES = 16 * 1024 * 1024;
 
+const NON_TRANSLATABLE_EXTENSION_RE =
+  /\.(wav|wem|ogg|mp3|flac|aac|m4a|bnk|pck|mp4|webm|avi|mov|mkv|png|jpg|jpeg|webp|gif|bmp|tga|dds|psd|svg|ico|fbx|obj|glb|gltf|blend|prefab|mat|physicmaterial|shader|cginc|hlsl|anim|controller|overridecontroller|unity|asset|resource|ress|dll|exe|so|dylib|bin|dat|pak|vpk|rpa|rpyc|rpy|js|ts|css|html|htm|php|py|cs|cpp|h|json|xml|yaml|yml|ini|cfg|log|txt|csv|tsv|ttf|otf|woff|woff2|bak|tmp|meta)$/i;
+
+const GUID_PATTERN_RE =
+  /[{(]?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[)}]?/i;
+
+const TECHNICAL_STANDALONE_TOKEN_RE =
+  /^(?:true|false|null|undefined|nan|none|nil|sfx|bgm|vo|wem|wav|ogg|mp3|bnk|guid|uuid|mac|win32|win64|dx11|dx12|vulkan|opengl|metal)$/i;
+
+function isNonTranslatableTechnicalString(trimmed: string): boolean {
+  if (TECHNICAL_STANDALONE_TOKEN_RE.test(trimmed)) return true;
+  if (/^#[0-9a-f]{3,8}$/i.test(trimmed)) return true;
+  if (/^(?:https?:|file:|asset:|res:|user:|steam:|mailto:)/i.test(trimmed)) return true;
+
+  if (!trimmed.includes(' ')) {
+    if (GUID_PATTERN_RE.test(trimmed)) return true;
+    if (NON_TRANSLATABLE_EXTENSION_RE.test(trimmed)) return true;
+    if (/^[A-Za-z0-9_.\-{}[\]]+(?:[\\/][A-Za-z0-9_.\-{}[\]]+)+$/.test(trimmed)) return true;
+    if (/^[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+$/.test(trimmed)) return true;
+    if (/^[a-z0-9]+(?:\.[a-z0-9_-]+)+$/i.test(trimmed)) return true;
+    if (/^[0-9a-f]{16,}$/i.test(trimmed)) return true;
+    if (
+      /^[a-z][a-zA-Z0-9]*[A-Z0-9][a-zA-Z0-9]*$/.test(trimmed) ||
+      /^[A-Z][a-z]+[A-Z][a-zA-Z0-9]*$/.test(trimmed) ||
+      /^[A-Za-z]+\d+$/.test(trimmed)
+    ) {
+      return true;
+    }
+  } else if (GUID_PATTERN_RE.test(trimmed) && NON_TRANSLATABLE_EXTENSION_RE.test(trimmed)) {
+    return true;
+  }
+
+  return false;
+}
+
 function shouldKeepText(text: string, skipEmptyOrNumeric: boolean): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
   if (!skipEmptyOrNumeric) return true;
   if (/^[\d\s.,:;!?+\-*/=_%(){}[\]<>\\/|]+$/.test(trimmed)) return false;
+  if (isNonTranslatableTechnicalString(trimmed)) return false;
   return /[a-zA-Z\u00C0-\u1EF9\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/.test(trimmed);
 }
 
@@ -48,6 +84,13 @@ const SKIP_DIRS = new Set([
   'easyanticheat',
   'battleye',
   '__pycache__',
+  'generatedsoundbanks',
+  'soundbanks',
+  'wwise',
+  'fmod',
+  'shaders',
+  'materials',
+  'animations',
 ]);
 
 async function collectFiles(
@@ -585,6 +628,9 @@ const EXCLUDED_JSON_FILENAMES = new Set([
   'scriptingassemblies.json',
   'buildplayerdata.json',
   'unityconnectsettings.json',
+  'soundbanksinfo.json',
+  'plugininfo.json',
+  'catalog.json',
 ]);
 
 const TECHNICAL_JSON_KEYS = new Set([
@@ -597,6 +643,9 @@ const TECHNICAL_JSON_KEYS = new Set([
   'tag',
   'path',
   'file',
+  'filename',
+  'sourcepath',
+  'objectpath',
   'url',
   'uri',
   'icon',
@@ -611,6 +660,7 @@ const TECHNICAL_JSON_KEYS = new Set([
   'channel',
   'builtutc',
   'hash',
+  'checksum',
   'seed',
   'localecode',
   'layout',
@@ -618,11 +668,51 @@ const TECHNICAL_JSON_KEYS = new Set([
   'hex',
   'nation',
   'date',
+  'shortid',
+  'soundbank',
+  'soundbanks',
+  'bank',
+  'bus',
+  'sfx',
+  'wem',
+  'wav',
+  'media',
+  'streamedfiles',
+  'includedmemoryfiles',
+  'referencedby',
+  'switchgroup',
+  'stategroup',
+  'rtpc',
+  'plugin',
+  'platform',
 ]);
 
 function isExcludedTextFile(lowerRel: string, fileLower: string): boolean {
+  const normalizedRel = `/${lowerRel.replace(/^\/+/, '')}`;
+  const isExplicitTextFile =
+    /(subtitle|dialogue|dialog|localization|locale|lang|strings|captions|transcript|story|quest)/i.test(
+      fileLower,
+    );
+
+  const inTechnicalMediaDir =
+    normalizedRel.includes('/generatedsoundbanks/') ||
+    normalizedRel.includes('/soundbanks/') ||
+    normalizedRel.includes('/wwise/') ||
+    normalizedRel.includes('/fmod/') ||
+    normalizedRel.includes('/addressables/') ||
+    normalizedRel.includes('/aa/') ||
+    ((normalizedRel.includes('/audio/') ||
+      normalizedRel.includes('/sfx/') ||
+      normalizedRel.includes('/bgm/') ||
+      normalizedRel.includes('/music/') ||
+      normalizedRel.includes('/shaders/') ||
+      normalizedRel.includes('/materials/') ||
+      normalizedRel.includes('/animations/')) &&
+      !isExplicitTextFile);
+
   return (
     EXCLUDED_JSON_FILENAMES.has(fileLower) ||
+    inTechnicalMediaDir ||
     fileLower.startsWith('.hokavh') ||
     fileLower.endsWith('.deps.json') ||
     fileLower.endsWith('.runtimeconfig.json') ||

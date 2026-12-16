@@ -3,6 +3,10 @@ import './App.css';
 import './styles/workspace-pages.css';
 import { Badge, Button, Card, PageHeader } from './components/ui';
 import { TRANSLATION_STYLES } from './data/translation-styles';
+import {
+  buildTranslationPlan,
+  chunkTranslationEntries,
+} from './utils/translation-memory';
 import GameLibraryPage from './features/game-library/GameLibraryPage';
 import ProjectListPage from './features/project-setup/ProjectListPage';
 import ExtractionPage from './features/extraction/ExtractionPage';
@@ -196,7 +200,7 @@ function App() {
   });
   const [settings, setSettings] = useState<AppSettings>(initialState.settings);
 
-  const [appVersion, setAppVersion] = useState('1.0.4');
+  const [appVersion, setAppVersion] = useState('1.2.0');
   const [updateCheck, setUpdateCheck] = useState<AppUpdateCheckResult | null>(null);
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
   const [isDownloadingUpdate, setIsDownloadingUpdate] = useState(false);
@@ -619,7 +623,7 @@ function App() {
       status: 'in-progress',
       startedAt: startedAtIso,
       pipelineStage: 'extracting',
-      pipelineNote: 'Bước 1/4: Đang quét thư mục game để trích xuất câu chữ...',
+      pipelineNote: 'Bước 1/2: Đang quét thư mục game để trích xuất câu chữ...',
       estimatedFinishAt: new Date(runStartMs + 25_000).toISOString(),
     });
 
@@ -732,36 +736,76 @@ function App() {
             notes: term.notes,
           }));
 
-        // Chia lô thông minh: tối đa 20 câu hoặc ~3.200 ký tự mỗi lô để tránh timeout với văn bản dài
-        const chunks: TranslationEntry[][] = [];
-        let curChunk: TranslationEntry[] = [];
-        let curChars = 0;
-        for (const item of untranslated) {
-          const itemChars = item.source.length;
-          if (curChunk.length > 0 && (curChunk.length >= 20 || curChars + itemChars > 3200)) {
-            chunks.push(curChunk);
-            curChunk = [];
-            curChars = 0;
+        const plan = buildTranslationPlan(untranslated, workingEntries);
+        const sourceDraftMap = new Map<string, string>();
+        for (const item of workingEntries) {
+          if (item.status === 'translated' && item.target.trim()) {
+            if (!sourceDraftMap.has(item.source)) {
+              sourceDraftMap.set(item.source, item.target);
+            }
           }
-          curChunk.push(item);
-          curChars += itemChars;
         }
-        if (curChunk.length > 0) chunks.push(curChunk);
 
+        const applyResultsToWorking = (
+          items: Array<{ id: string; target: string }>,
+        ): number => {
+          if (items.length === 0) return 0;
+          const expanded = new Map<string, string>();
+          const entryById = new Map(workingEntries.map((e) => [e.id, e]));
+
+          for (const res of items) {
+            if (!res.target.trim()) continue;
+            expanded.set(res.id, res.target);
+            const origin = entryById.get(res.id);
+            if (origin && !sourceDraftMap.has(origin.source)) {
+              sourceDraftMap.set(origin.source, res.target);
+            }
+            const peers = plan.sameContextPeersByRepId.get(res.id) ?? [];
+            for (const peer of peers) {
+              expanded.set(peer.id, res.target);
+            }
+          }
+
+          if (expanded.size === 0) return 0;
+          workingEntries = workingEntries.map((item) => {
+            const translatedTarget = expanded.get(item.id);
+            return translatedTarget !== undefined
+              ? {
+                  ...item,
+                  target: translatedTarget,
+                  status: 'translated',
+                }
+              : item;
+          });
+          handleApplyBatchTranslations(
+            Array.from(expanded.entries()).map(([id, target]) => ({ id, target })),
+          );
+          return expanded.size;
+        };
+
+        if (plan.instantMatches.length > 0) {
+          applyResultsToWorking(plan.instantMatches);
+        }
+
+        const primaryChunks = chunkTranslationEntries(plan.primaryQueue, 20, 3200);
+        const verifyChunks = chunkTranslationEntries(plan.crossContextPending, 30, 3400);
+        const totalBatches = primaryChunks.length + verifyChunks.length;
         const aiStartMs = currentTimestampMs();
-        let translatedSoFar = workingEntries.length - untranslated.length;
-        let doneInSession = 0;
+        let translatedSoFar = workingEntries.filter(
+          (item) => item.status === 'skipped' || item.target.trim().length > 0,
+        ).length;
+        let completedBatches = 0;
 
         patchProjectMeta(projectId, {
           pipelineStage: 'translating',
-          pipelineNote: `Bước 2/4: Đang gọi AI (${resolvedModel}) dịch ${translatedSoFar}/${workingEntries.length} dòng...`,
+          pipelineNote: `Bước 2/2: Đã tái sử dụng ${plan.instantMatches.length} câu trùng · Đang gọi AI (${resolvedModel}) dịch ${translatedSoFar}/${workingEntries.length} dòng...`,
           estimatedFinishAt: new Date(
-            currentTimestampMs() + untranslated.length * 180 + 5_000,
+            currentTimestampMs() + Math.max(1, totalBatches) * 2_200 + 4_000,
           ).toISOString(),
         });
 
         const translateChunkWithRecovery = async (
-          subEntries: TranslationEntry[],
+          subEntries: Array<TranslationEntry & { draftTarget?: string }>,
         ): Promise<{ model: string; results: Array<{ id: string; target: string }> }> => {
           const payload = {
             provider: providerId,
@@ -777,6 +821,7 @@ function App() {
               source: item.source,
               context: item.context,
               file: item.file,
+              ...(item.draftTarget ? { draftTarget: item.draftTarget } : {}),
             })),
             glossary: projectGlossary,
             openaiApiKey: settings.chatgptApiKey,
@@ -795,7 +840,6 @@ function App() {
               return { model: resolvedModel, results: [] };
             }
 
-            // Nếu lô vẫn timeout/quá tải và có nhiều hơn 1 câu, tách đôi để cô lập câu lỗi
             if (subEntries.length > 1) {
               const mid = Math.ceil(subEntries.length / 2);
               const firstHalf = await translateChunkWithRecovery(subEntries.slice(0, mid));
@@ -808,7 +852,6 @@ function App() {
               };
             }
 
-            // Nếu đã tách còn đúng 1 câu nhưng vẫn lỗi dai dẳng (timeout/quá dài/code) -> tự động bỏ qua câu này để không kẹt cả dự án
             try {
               return await window.hokavh.translateEntriesWithAI(payload);
             } catch {
@@ -825,53 +868,72 @@ function App() {
           }
         };
 
-        for (const chunk of chunks) {
-          if (cancelAutoProjectsRef.current.has(projectId)) {
+        const runBatches = async (
+          batches: Array<Array<TranslationEntry & { draftTarget?: string }>>,
+          stageLabel: string,
+        ) => {
+          for (const chunk of batches) {
+            if (cancelAutoProjectsRef.current.has(projectId)) {
+              patchProjectMeta(projectId, {
+                status: 'paused',
+                pipelineStage: 'idle',
+                pipelineNote: `Đã tạm dừng ở ${translatedSoFar}/${workingEntries.length} dòng. Dữ liệu đã dịch được lưu an toàn.`,
+                estimatedFinishAt: undefined,
+              });
+              return false;
+            }
+
+            const preparedChunk = chunk.map((item) => ({
+              ...item,
+              draftTarget: item.draftTarget ?? sourceDraftMap.get(item.source),
+            }));
+
+            const response = await translateChunkWithRecovery(preparedChunk);
+            applyResultsToWorking(response.results);
+
+            completedBatches += 1;
+            translatedSoFar = workingEntries.filter(
+              (item) => item.status === 'skipped' || item.target.trim().length > 0,
+            ).length;
+
+            const elapsedMs = Math.max(500, currentTimestampMs() - aiStartMs);
+            const msPerBatch = elapsedMs / Math.max(1, completedBatches);
+            const remainingBatches = Math.max(0, totalBatches - completedBatches);
+            const etaIso = new Date(
+              currentTimestampMs() + remainingBatches * msPerBatch + 2_000,
+            ).toISOString();
+
             patchProjectMeta(projectId, {
-              status: 'paused',
-              pipelineStage: 'idle',
-              pipelineNote: `Đã tạm dừng ở ${translatedSoFar}/${workingEntries.length} dòng. Dữ liệu đã dịch được lưu an toàn.`,
+              pipelineStage: 'translating',
+              pipelineNote: `Bước 2/2 (${stageLabel}): Đã xử lý ${translatedSoFar}/${workingEntries.length} dòng (${response.model})${runtimeSkippedCount > 0 ? ` · bỏ qua ${runtimeSkippedCount} mục lỗi` : ''}...`,
+              estimatedFinishAt: etaIso,
             });
-            return;
+
+            if (!cancelAutoProjectsRef.current.has(projectId) && remainingBatches > 0) {
+              await new Promise((resolve) => window.setTimeout(resolve, 250));
+            }
           }
+          return true;
+        };
 
-          const response = await translateChunkWithRecovery(chunk);
+        const primaryOk = await runBatches(primaryChunks, 'Dịch câu gốc');
+        if (!primaryOk) return;
 
-          if (response.results.length > 0) {
-            const batchMap = new Map(response.results.map((r) => [r.id, r.target]));
-            workingEntries = workingEntries.map((item) => {
-              const translatedTarget = batchMap.get(item.id);
-              return translatedTarget !== undefined
-                ? {
-                    ...item,
-                    target: translatedTarget,
-                    status: translatedTarget.trim() ? 'translated' : item.status,
-                  }
-                : item;
-            });
-            handleApplyBatchTranslations(response.results);
-          }
+        if (verifyChunks.length > 0) {
+          const verifyOk = await runBatches(verifyChunks, 'Kiểm tra ngữ cảnh lặp');
+          if (!verifyOk) return;
+        }
 
-          doneInSession += chunk.length;
-          translatedSoFar = workingEntries.filter(
-            (item) => item.status === 'skipped' || item.target.trim().length > 0,
-          ).length;
-          const elapsedMs = Math.max(500, currentTimestampMs() - aiStartMs);
-          const msPerLine = elapsedMs / Math.max(1, doneInSession);
-          const remaining = Math.max(0, untranslated.length - doneInSession);
-          const etaIso = new Date(
-            currentTimestampMs() + remaining * msPerLine + 4_000,
-          ).toISOString();
-
-          patchProjectMeta(projectId, {
-            pipelineStage: 'translating',
-            pipelineNote: `Bước 2/4: Đã xử lý ${translatedSoFar}/${workingEntries.length} dòng (${response.model})${runtimeSkippedCount > 0 ? ` · bỏ qua ${runtimeSkippedCount} mục code/lỗi` : ''}...`,
-            estimatedFinishAt: etaIso,
-          });
-
-          if (!cancelAutoProjectsRef.current.has(projectId) && remaining > 0) {
-            await new Promise((resolve) => window.setTimeout(resolve, 350));
-          }
+        // Lượt quét bù cuối cùng để đảm bảo không bỏ sót bất kỳ câu đơn giản nào
+        const leftoverUntranslated = workingEntries.filter(
+          (item) =>
+            item.status !== 'skipped' &&
+            (item.status !== 'translated' || !item.target.trim()),
+        );
+        if (leftoverUntranslated.length > 0 && !cancelAutoProjectsRef.current.has(projectId)) {
+          const recoveryChunks = chunkTranslationEntries(leftoverUntranslated, 10, 2000);
+          const recoveryOk = await runBatches(recoveryChunks, 'Dịch bù câu còn sót');
+          if (!recoveryOk) return;
         }
       }
 
@@ -879,82 +941,27 @@ function App() {
         patchProjectMeta(projectId, {
           status: 'paused',
           pipelineStage: 'idle',
-          pipelineNote: 'Đã tạm dừng trước khi đóng gói.',
+          pipelineNote: 'Đã tạm dừng quy trình dịch.',
           estimatedFinishAt: undefined,
         });
         return;
       }
 
-      // 3. Đóng gói bản Việt hóa
-      patchProjectMeta(projectId, {
-        pipelineStage: 'packaging',
-        pipelineNote: 'Bước 3/4: Đang kiểm tra phông chữ & đóng gói bản Việt hóa...',
-        estimatedFinishAt: new Date(currentTimestampMs() + 4_000).toISOString(),
-      });
-
-      const built = await window.hokavh.buildLocalizationPackage({
-        projectId,
-        projectName: targetProject.name,
-        gameName: targetProject.game.name,
-        gamePath: targetProject.game.path,
-        engine: targetProject.game.engine,
-        platform: targetProject.game.platform ?? 'Bản rời (DRM-Free)',
-        version: '1.0.0',
-        releaseNotes: `Bản Việt hóa tự động bởi HOKAVH (${targetProject.profile}).`,
-        preferSafeMod: settings.preferModPatchMode,
-        showCreditsBanner: true,
-        appendTitleCredit: true,
-        creditsText: 'Việt hóa bởi HOKAVH',
-        useDirectXOverlay: false,
-        projectsDir: settings.projectsDir,
-        fontName: fontConfig.fontName,
-        fontFilePath: fontConfig.fontFilePath,
-        entries: workingEntries
-          .filter((item) => item.status !== 'skipped')
-          .map((item) => ({
-            id: item.id,
-            file: item.file,
-            context: item.context,
-            source: item.source,
-            target: item.target,
-          })),
-      });
-
-      handlePackageBuilt({
-        packageId: built.packageId,
-        packageName: built.packageName,
-        packageDir: built.packageDir,
-        projectId,
-        gameId: targetProject.game.id,
-        gameName: targetProject.game.name,
-        engine: targetProject.game.engine,
-        version: '1.0.0',
-        filesWritten: built.filesWritten,
-        translatedCount: built.translatedCount,
-        builtAt: built.builtAt,
-        containsProxyDll: built.containsProxyDll,
-      });
-
-      // 4. Sao lưu tệp gốc & Cài bản Việt hóa thẳng vào game
-      patchProjectMeta(projectId, {
-        pipelineStage: 'installing',
-        pipelineNote: 'Bước 4/4: Đang sao lưu bản gốc & cài bản Việt hóa vào game...',
-        estimatedFinishAt: new Date(currentTimestampMs() + 2_000).toISOString(),
-      });
-
-      const installMsg = await handleInstallBuiltPackage(
-        targetProject.game.id,
-        built.packageDir,
-        settings.autoBackupBeforeInstall,
-      );
-
+      const finalTranslatedCount = workingEntries.filter(
+        (item) => item.status === 'skipped' || item.target.trim().length > 0,
+      ).length;
+      const remainingAfterAll = Math.max(0, workingEntries.length - finalTranslatedCount);
       const finishedIso = new Date().toISOString();
+
       patchProjectMeta(projectId, {
-        status: 'completed',
+        status: remainingAfterAll === 0 ? 'completed' : 'in-progress',
         pipelineStage: 'done',
-        completedAt: finishedIso,
-        estimatedFinishAt: finishedIso,
-        pipelineNote: `Hoàn tất 100%! ${installMsg}`,
+        completedAt: remainingAfterAll === 0 ? finishedIso : undefined,
+        estimatedFinishAt: remainingAfterAll === 0 ? finishedIso : undefined,
+        pipelineNote:
+          remainingAfterAll === 0
+            ? `Hoàn tất trích xuất & dịch ${finalTranslatedCount}/${workingEntries.length} dòng! Hãy chuyển sang "Xem / Sửa chữ" để rà soát hoặc "Đóng gói & Kiểm tra" để tự đóng gói và cài đặt vào game.`
+            : `Đã dịch ${finalTranslatedCount}/${workingEntries.length} dòng (còn ${remainingAfterAll} dòng chưa dịch). Hãy bấm "Tiếp tục" hoặc mở "Xem / Sửa chữ" để hoàn tất trước khi tự đóng gói.`,
       });
     } catch (error) {
       const rawMsg =

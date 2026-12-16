@@ -2,6 +2,10 @@ import { useMemo, useRef, useState } from 'react';
 import { Badge, Button, Card, PageHeader, Select } from '../../components/ui';
 import { ProjectBanner } from '../../components/ui/ProjectBanner';
 import { AI_PROVIDERS, TRANSLATION_STYLES } from '../../data/translation-styles';
+import {
+  buildTranslationPlan,
+  chunkTranslationEntries,
+} from '../../utils/translation-memory';
 import type {
   AIProvider,
   AppSettings,
@@ -154,13 +158,15 @@ export default function TranslationEditorPage({
     );
   };
 
-  const runAITranslation = async (targetItems: TranslationEntry[]): Promise<number> => {
-    if (!activeProject || targetItems.length === 0) return 0;
+  const runAITranslation = async (
+    targetItems: Array<TranslationEntry & { draftTarget?: string }>,
+  ): Promise<{ count: number; results: Array<{ id: string; target: string }> }> => {
+    if (!activeProject || targetItems.length === 0) return { count: 0, results: [] };
     if (!resolvedModel) {
       setAiError(
         `Chưa có model ${currentAiProvider?.name ?? 'AI'} khả dụng. Hãy vào Cài đặt để đăng nhập hoặc nhập API Key.`,
       );
-      return 0;
+      return { count: 0, results: [] };
     }
 
     setAiError('');
@@ -188,6 +194,7 @@ export default function TranslationEditorPage({
         source: item.source,
         context: item.context,
         file: item.file,
+        ...(item.draftTarget ? { draftTarget: item.draftTarget } : {}),
       })),
       glossary: projectGlossary,
       openaiApiKey: settings.chatgptApiKey,
@@ -200,7 +207,7 @@ export default function TranslationEditorPage({
         `Đã dịch ${response.results.length} dòng bằng ${currentAiProvider?.name ?? response.provider} (${response.model}) theo phong cách "${activeProject.profile}".`,
       );
     }
-    return response.results.length;
+    return { count: response.results.length, results: response.results };
   };
 
   const handleTranslateBatch = async () => {
@@ -227,8 +234,46 @@ export default function TranslationEditorPage({
 
     const queue = [...untranslatedEntries];
     const total = queue.length;
-    const chunkSize = 25;
+    const plan = buildTranslationPlan(queue, projectEntries);
+    const sourceDraftMap = new Map<string, string>();
+    for (const item of projectEntries) {
+      if (item.status === 'translated' && item.target.trim()) {
+        if (!sourceDraftMap.has(item.source)) {
+          sourceDraftMap.set(item.source, item.target);
+        }
+      }
+    }
+
     let completed = 0;
+    const translatedIds = new Set<string>();
+    const entryById = new Map(queue.map((e) => [e.id, e]));
+
+    const applyExpanded = (items: Array<{ id: string; target: string }>) => {
+      const batchToApply: Array<{ id: string; target: string }> = [];
+      for (const res of items) {
+        if (!res.target.trim()) continue;
+        if (!translatedIds.has(res.id)) {
+          translatedIds.add(res.id);
+          batchToApply.push({ id: res.id, target: res.target });
+        }
+        const origin = entryById.get(res.id);
+        if (origin && !sourceDraftMap.has(origin.source)) {
+          sourceDraftMap.set(origin.source, res.target);
+        }
+        const peers = plan.sameContextPeersByRepId.get(res.id) ?? [];
+        for (const peer of peers) {
+          if (!translatedIds.has(peer.id)) {
+            translatedIds.add(peer.id);
+            batchToApply.push({ id: peer.id, target: res.target });
+          }
+        }
+      }
+      if (batchToApply.length > 0) {
+        onApplyBatchTranslations(batchToApply);
+        completed = translatedIds.size;
+        setAutoProgress({ done: Math.min(completed, total), total });
+      }
+    };
 
     cancelAutoRef.current = false;
     setIsTranslatingAll(true);
@@ -237,38 +282,62 @@ export default function TranslationEditorPage({
     setAutoProgress({ done: 0, total });
 
     try {
-      for (let i = 0; i < queue.length; i += chunkSize) {
-        if (cancelAutoRef.current) {
-          setAiMessage(
-            `Đã tạm dừng theo yêu cầu. Đã dịch xong ${completed}/${total} câu — bạn có thể bấm "Dịch hết tất cả" để chạy tiếp các câu còn lại.`,
-          );
-          break;
-        }
+      if (plan.instantMatches.length > 0) {
+        applyExpanded(plan.instantMatches);
+      }
 
-        const chunk = queue.slice(i, i + chunkSize);
-        let translatedInChunk = 0;
-
-        try {
-          translatedInChunk = await runAITranslation(chunk);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          // Tự động chờ 2.5s và thử lại 1 lần nếu gặp giới hạn tốc độ (429)
-          if (msg.includes('429')) {
-            await new Promise((resolve) => window.setTimeout(resolve, 2500));
-            if (cancelAutoRef.current) break;
-            translatedInChunk = await runAITranslation(chunk);
-          } else {
-            throw err;
+      const runChunkList = async (
+        chunks: Array<Array<TranslationEntry & { draftTarget?: string }>>,
+      ): Promise<boolean> => {
+        for (const rawChunk of chunks) {
+          if (cancelAutoRef.current) {
+            setAiMessage(
+              `Đã tạm dừng theo yêu cầu. Đã dịch xong ${completed}/${total} câu — bạn có thể bấm "Dịch hết tất cả" để chạy tiếp các câu còn lại.`,
+            );
+            return false;
           }
-        }
 
-        completed += translatedInChunk > 0 ? translatedInChunk : chunk.length;
-        setAutoProgress({ done: Math.min(completed, total), total });
+          const chunk = rawChunk.map((item) => ({
+            ...item,
+            draftTarget: item.draftTarget ?? sourceDraftMap.get(item.source),
+          }));
+
+          let resOut: { count: number; results: Array<{ id: string; target: string }> };
+          try {
+            resOut = await runAITranslation(chunk);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (msg.includes('429')) {
+              await new Promise((resolve) => window.setTimeout(resolve, 2500));
+              if (cancelAutoRef.current) return false;
+              resOut = await runAITranslation(chunk);
+            } else {
+              throw err;
+            }
+          }
+
+          applyExpanded(resOut.results);
+        }
+        return true;
+      };
+
+      const primaryChunks = chunkTranslationEntries(plan.primaryQueue, 20, 3200);
+      if (!(await runChunkList(primaryChunks))) return;
+
+      if (plan.crossContextPending.length > 0) {
+        const verifyChunks = chunkTranslationEntries(plan.crossContextPending, 30, 3400);
+        if (!(await runChunkList(verifyChunks))) return;
+      }
+
+      const leftover = queue.filter((item) => !translatedIds.has(item.id));
+      if (leftover.length > 0 && !cancelAutoRef.current) {
+        const recoveryChunks = chunkTranslationEntries(leftover, 10, 2000);
+        await runChunkList(recoveryChunks);
       }
 
       if (!cancelAutoRef.current) {
         setAiMessage(
-          `Hoàn tất dịch toàn bộ ${completed}/${total} câu bằng ${currentAiProvider?.name ?? activeProviderId} (${resolvedModel})!`,
+          `Hoàn tất dịch ${completed}/${total} câu (đã tái sử dụng ${plan.instantMatches.length} câu trùng ngữ cảnh) bằng ${currentAiProvider?.name ?? activeProviderId} (${resolvedModel})!`,
         );
       }
     } catch (error) {

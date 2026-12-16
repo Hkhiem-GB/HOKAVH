@@ -133,11 +133,9 @@ export default function ProjectCard({
   const startButtonLabel =
     project.status === 'not-started'
       ? 'Bắt đầu'
-      : isFullyTranslated && project.status !== 'completed'
-        ? 'Đóng gói & Cài ngay'
-        : project.status === 'completed'
-          ? 'Chạy lại tự động'
-          : 'Tiếp tục';
+      : isFullyTranslated || project.status === 'completed'
+        ? 'Dịch lại / Bổ sung'
+        : 'Tiếp tục';
 
   return (
     <Card className="project-card" padding="none">
@@ -197,9 +195,9 @@ export default function ProjectCard({
               )
             )}
 
-            {project.status === 'completed' && onGoToPackaging && (
-              <Button variant="secondary" size="sm" onClick={() => onGoToPackaging(project.id)}>
-                Xuất chia sẻ (.zip)
+            {(project.status === 'completed' || isFullyTranslated) && onGoToPackaging && (
+              <Button variant="primary" size="sm" onClick={() => onGoToPackaging(project.id)}>
+                Đóng gói & Cài đặt
               </Button>
             )}
 

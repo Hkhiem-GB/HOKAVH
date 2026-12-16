@@ -59,10 +59,15 @@ type ArchiveMetadata = {
 };
 
 const EXCLUDED_EXE_PATTERN =
-  /unins|uninstall|setup|redist|vcredist|dxsetup|dxwebsetup|dotnet|crash|unitycrashhandler|notification_helper|crashpad|ueprereq|prereq|report|updater|launcher_helper|cefsubprocess|bootstrap/i;
+  /unins|uninstall|setup|redist|vcredist|dxsetup|dxwebsetup|dotnet|crash|unitycrashhandler|notification_helper|crashpad|ueprereq|prereq|report|updater|launcher_helper|cefsubprocess|bootstrap|gbemu|steamclient_loader|smartsteamloader|(?:^|[\s._-])(?:gse|change[\s._-]*name|settings?|creat(?:e)?[\s._-]*shortcuts?)(?:$|[\s._-]|\.exe)/i;
+
+const LND_EXE_PATTERN = /(?:^|[\s._-])lnd(?:$|[\s._-]|\.exe)/i;
 
 const GENERIC_RUNTIME_PATTERN =
-  /^(nwjs|electron|chromium|node\.?js|unity|unityplayer|unreal|unreal engine|godot|godot engine|ren'?py|python|java|cef|microsoft|valve|steam|bootstrapper|game|application)$/i;
+  /^(nwjs|electron|chromium|node\.?js|unity|unityplayer|unreal|unreal engine|godot|godot engine|ren'?py|python|java|cef|microsoft|valve|steam|bootstrapper|game|application|gbemu|goldberg|gse|lnd game launcher|game launcher|linkneverdie|change name|settings|create shortcut|creat shortcut)$/i;
+
+const UNWANTED_PE_NAME_PATTERN =
+  /(gbemu|goldberg|gse\s*-|change\s*name|linkneverdie|creat(?:e)?\s*shortcut|lnd\s+game\s+launcher)/i;
 
 const IMAGE_MIME_TYPES: Record<string, string> = {
   '.png': 'image/png',
@@ -132,16 +137,26 @@ function extractQuotedValue(content: string, pattern: RegExp): string {
 function cleanName(value: string): string {
   return value
     .replace(/\.exe$/i, '')
+    .replace(/[-_\s]+lnd\s*(?:game\s*)?launcher$/i, '')
     .replace(/-Win(?:64|32)-Shipping$/i, '')
     .replace(/[_]+/g, ' ')
+    .replace(/^[-.\s]+|[-.\s]+$/g, '')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function cleanFolderDisplayName(folderBaseName: string): string {
+  const withoutTags = folderBaseName
+    .replace(/(?:[._\s-]+)?(?:v?\d+(?:\.\d+){1,3}|linkneverdie(?:\.com)?|lnd|codex|rune|plaza|tenoke|fitgirl|dodi|repack|crack).*$/i, '')
+    .replace(/\./g, ' ');
+  return cleanName(withoutTags);
 }
 
 function isMeaningfulName(value: string): boolean {
   const trimmed = cleanName(value);
   if (trimmed.length < 2) return false;
   if (GENERIC_RUNTIME_PATTERN.test(trimmed)) return false;
+  if (UNWANTED_PE_NAME_PATTERN.test(trimmed)) return false;
   if (/^v?\d+(?:\.\d+){1,3}$/i.test(trimmed)) return false;
   return true;
 }
@@ -170,7 +185,11 @@ function normalizeCompare(value: string): string {
 }
 
 async function findExecutableCandidates(rootPath: string, rootEntries: DirectoryEntry[]): Promise<string[]> {
-  const folderNorm = normalizeCompare(basename(rootPath));
+  const rawFolderNorm = normalizeCompare(basename(rootPath));
+  const cleanFolderNorm = normalizeCompare(cleanFolderDisplayName(basename(rootPath)));
+  const subDirNorms = new Set(
+    rootEntries.filter((entry) => entry.isDirectory).map((entry) => normalizeCompare(entry.name)),
+  );
   const candidates: Array<{ path: string; score: number }> = [];
 
   const collectFromDir = async (dirPath: string, entries: DirectoryEntry[], depth: number) => {
@@ -179,16 +198,37 @@ async function findExecutableCandidates(rootPath: string, rootEntries: Directory
         if (EXCLUDED_EXE_PATTERN.test(entry.name)) continue;
 
         const fullPath = join(dirPath, entry.name);
-        const exeNorm = normalizeCompare(entry.name.replace(/\.exe$/i, ''));
+        const exeNorm = normalizeCompare(cleanName(entry.name));
+        const isLndExe = LND_EXE_PATTERN.test(entry.name);
         let score = depth === 0 ? 40 : 15;
 
-        if (exeNorm && folderNorm && (exeNorm === folderNorm || folderNorm.includes(exeNorm) || exeNorm.includes(folderNorm))) {
-          score += 80;
+        // Ưu tiên hàng đầu file có chữ LND (ví dụ: _Game - LND Game Launcher.exe)
+        if (isLndExe) {
+          score += depth === 0 ? 500 : 420;
+        }
+
+        // Sau LND, ưu tiên file .exe khớp tên game / thư mục game
+        const folderMatched =
+          (cleanFolderNorm &&
+            exeNorm &&
+            (exeNorm === cleanFolderNorm ||
+              cleanFolderNorm.includes(exeNorm) ||
+              exeNorm.includes(cleanFolderNorm))) ||
+          (rawFolderNorm &&
+            exeNorm &&
+            (exeNorm === rawFolderNorm ||
+              rawFolderNorm.includes(exeNorm) ||
+              exeNorm.includes(rawFolderNorm)));
+        if (folderMatched) {
+          score += 150;
+        }
+        if (exeNorm && subDirNorms.has(exeNorm)) {
+          score += 70;
         }
         if (/-Win(?:64|32)-Shipping\.exe$/i.test(entry.name)) {
           score += 55;
         }
-        if (/launcher/i.test(entry.name)) {
+        if (/launcher/i.test(entry.name) && !isLndExe) {
           score -= 15;
         }
 
@@ -321,7 +361,10 @@ async function readPeVersionInfo(exePath: string): Promise<PeMetadata | null> {
 
     const isGenericRuntime =
       GENERIC_RUNTIME_PATTERN.test(productName.trim()) ||
-      GENERIC_RUNTIME_PATTERN.test(fileDescription.trim());
+      GENERIC_RUNTIME_PATTERN.test(fileDescription.trim()) ||
+      UNWANTED_PE_NAME_PATTERN.test(productName.trim()) ||
+      UNWANTED_PE_NAME_PATTERN.test(fileDescription.trim()) ||
+      UNWANTED_PE_NAME_PATTERN.test(companyName.trim());
 
     return {
       exePath,
@@ -1092,31 +1135,58 @@ async function detectUnreal(
   rootPath: string,
   entries: DirectoryEntry[],
 ): Promise<GameDetectionResult | null> {
-  const binariesDirectory = entries.find(
+  let unrealBasePath = rootPath;
+
+  let binariesDirectory = entries.find(
     (entry) => entry.isDirectory && entry.name.toLowerCase() === 'binaries',
   );
-  const contentDirectory = entries.find(
+  let contentDirectory = entries.find(
     (entry) => entry.isDirectory && entry.name.toLowerCase() === 'content',
   );
-  const uprojectEntry = entries.find(
+  let uprojectEntry = entries.find(
     (entry) => entry.isFile && extname(entry.name).toLowerCase() === '.uproject',
   );
+
+  // Nhiều game Unreal đặt Content/ và Binaries/ bên trong thư mục con (ví dụ RaccoonGame/Content)
+  if (!uprojectEntry && (!binariesDirectory || !contentDirectory)) {
+    for (const sub of entries) {
+      if (!sub.isDirectory) continue;
+      const subPath = join(rootPath, sub.name);
+      const subEntries = await readDirectory(subPath);
+      const subBin = subEntries.find(
+        (entry) => entry.isDirectory && entry.name.toLowerCase() === 'binaries',
+      );
+      const subContent = subEntries.find(
+        (entry) => entry.isDirectory && entry.name.toLowerCase() === 'content',
+      );
+      const subUproject = subEntries.find(
+        (entry) => entry.isFile && extname(entry.name).toLowerCase() === '.uproject',
+      );
+      if (subUproject || (subBin && subContent)) {
+        unrealBasePath = subPath;
+        binariesDirectory = subBin;
+        contentDirectory = subContent;
+        uprojectEntry = subUproject;
+        break;
+      }
+    }
+  }
 
   if (!uprojectEntry && (!binariesDirectory || !contentDirectory)) return null;
 
   const hasWin64 = binariesDirectory
-    ? (await readDirectory(join(rootPath, binariesDirectory.name))).some(
+    ? (await readDirectory(join(unrealBasePath, binariesDirectory.name))).some(
         (entry) => entry.isDirectory && entry.name.toLowerCase() === 'win64',
       )
     : false;
 
-  const hasPaks = contentDirectory ? await hasUnrealPaks(rootPath) : false;
+  const hasPaks = contentDirectory ? await hasUnrealPaks(unrealBasePath) : false;
   if (!uprojectEntry && !hasWin64 && !hasPaks) return null;
 
   let uprojectName = '';
   let engineAssoc = '';
   if (uprojectEntry) {
-    const raw = await readTextFile(join(rootPath, uprojectEntry.name));
+    const raw = await readTextFile(join(unrealBasePath, uprojectEntry.name));
     if (raw) {
       try {
         const parsed = JSON.parse(raw) as { EngineAssociation?: string; Description?: string };
@@ -1299,13 +1369,13 @@ export async function detectGame(
 
   const primaryExePath = exeCandidates[0] ?? null;
   let peMeta: PeMetadata | null = null;
-  for (const exeCandidate of exeCandidates.slice(0, 3)) {
+  for (const exeCandidate of exeCandidates.slice(0, 4)) {
     const meta = await readPeVersionInfo(exeCandidate);
-    if (meta && !meta.isGenericRuntime) {
+    if (meta && !meta.isGenericRuntime && isMeaningfulName(meta.productName || meta.fileDescription)) {
       peMeta = meta;
       break;
     }
-    if (!peMeta && meta) {
+    if (!peMeta && meta && !meta.isGenericRuntime) {
       peMeta = meta;
     }
   }
@@ -1335,7 +1405,7 @@ export async function detectGame(
   const exeFileName = primaryExePath ? cleanName(basename(primaryExePath, '.exe')) : '';
   const safeExeName = isMeaningfulName(exeFileName) ? exeFileName : '';
   const archiveName = archiveMeta && isMeaningfulName(archiveMeta.name) ? cleanName(archiveMeta.name) : '';
-  const folderName = cleanName(basename(rootPath).replace(/\bv?\d+(?:\.\d+){1,3}.*$/i, ''));
+  const folderName = cleanFolderDisplayName(basename(rootPath));
 
   const resolvedName =
     storeMeta.name ||

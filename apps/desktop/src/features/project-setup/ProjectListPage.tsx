@@ -181,7 +181,7 @@ export default function ProjectListPage({
       <PageHeader
         eyebrow="BƯỚC 2 · TRUNG TÂM TỰ ĐỘNG HÓA"
         title="Dự án Việt hóa"
-        description="Tạo dự án rồi bấm Bắt đầu — HOKAVH sẽ tự động trích xuất văn bản, gọi AI dịch toàn bộ, đóng gói và cài thẳng vào game cho bạn."
+        description="Tạo dự án rồi bấm Bắt đầu — HOKAVH sẽ tự động trích xuất văn bản và gọi AI dịch toàn bộ; sau đó bạn chuyển sang Trình biên tập hoặc Đóng gói để tự cài đặt vào game."
         actions={
           <Button onClick={() => setIsCreateOpen(true)}>
             <span>＋</span> Tạo dự án mới

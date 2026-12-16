@@ -6,6 +6,7 @@ export type TranslateEntryInput = {
   source: string;
   context: string;
   file: string;
+  draftTarget?: string;
 };
 
 export type TranslateGlossaryInput = {
@@ -51,6 +52,16 @@ function buildSystemPrompt(req: TranslateBatchRequest): string {
 
   const styleDetail = [req.styleSummary, req.customStyleNote].filter(Boolean).join(' | ');
 
+  const hasDrafts = req.entries.some((e) => Boolean(e.draftTarget?.trim()));
+  const draftRule = hasDrafts
+    ? [
+        '5. Tái sử dụng theo ngữ cảnh (khi mục có trường "draft"):',
+        '   - "draft" là bản dịch sẵn có của cùng câu gốc từ ngữ cảnh khác. Hãy đối chiếu "draft" với "context" và "file" của mục này.',
+        '   - Nếu "draft" đã đúng nghĩa, tự nhiên và hợp ngữ cảnh mới, HÃY GIỮ NGUYÊN "draft" làm "target".',
+        '   - Nếu "draft" chưa hợp ngữ cảnh mới (ví dụ khác loại từ danh từ/động từ, khác đối tượng/xưng hô hoặc sắc thái), hãy chỉnh sửa lại "target" cho thật hợp lý.',
+      ]
+    : [];
+
   return [
     `Bạn là chuyên gia bản địa hóa (Việt hóa) game "${req.gameName}".`,
     `Nhiệm vụ: Dịch các chuỗi văn bản từ "${req.sourceLanguage}" sang "${req.targetLanguage}".`,
@@ -64,22 +75,40 @@ function buildSystemPrompt(req: TranslateBatchRequest): string {
     '   - Giữ nguyên hoặc dịch bình thường các ngôn ngữ khác (French, Spanish, Japanese...), không đổi chúng thành Tiếng Việt.',
     '3. Tuân thủ đúng Bảng thuật ngữ sau (nếu xuất hiện trong câu):',
     glossaryLines,
-    '4. Chỉ trả về JSON hợp lệ theo đúng cấu trúc: {"translations": [{"id": "...", "target": "..."}]}. Không thêm giải thích hay markdown.',
+    '4. BẮT BUỘC dịch đầy đủ 100% tất cả các mục theo đúng "id" được gửi lên (kể cả từ đơn ngắn). Chỉ trả về JSON hợp lệ theo đúng cấu trúc: {"translations": [{"id": "...", "target": "..."}]}. Không thêm giải thích hay markdown.',
+    ...draftRule,
   ].join('\n');
 }
 
-function buildUserPrompt(entries: TranslateEntryInput[]): string {
-  return JSON.stringify({
-    items: entries.map((e) => ({
-      id: e.id,
+function buildUserPromptWithShortIds(entries: TranslateEntryInput[]): {
+  prompt: string;
+  indexToRealId: Map<string, string>;
+} {
+  const indexToRealId = new Map<string, string>();
+  const items = entries.map((e, idx) => {
+    const shortId = String(idx);
+    indexToRealId.set(shortId, e.id);
+    const payload: Record<string, string> = {
+      id: shortId,
       file: e.file,
       context: e.context,
       source: e.source,
-    })),
+    };
+    if (e.draftTarget?.trim()) {
+      payload.draft = e.draftTarget.trim();
+    }
+    return payload;
   });
+  return {
+    prompt: JSON.stringify({ items }),
+    indexToRealId,
+  };
 }
 
-function parseTranslationsJson(rawText: string, expectedIds: string[]): TranslatedItemResult[] {
+function parseTranslationsJson(
+  rawText: string,
+  indexToRealId: Map<string, string>,
+): TranslatedItemResult[] {
   const cleaned = rawText
     .trim()
     .replace(/^```json\s*/i, '')
@@ -88,7 +117,7 @@ function parseTranslationsJson(rawText: string, expectedIds: string[]): Translat
     .trim();
 
   const parsed = JSON.parse(cleaned) as {
-    translations?: Array<{ id?: string; target?: string }>;
+    translations?: Array<{ id?: string | number; target?: string }>;
   };
 
   if (!Array.isArray(parsed.translations)) {
@@ -97,17 +126,24 @@ function parseTranslationsJson(rawText: string, expectedIds: string[]): Translat
 
   const map = new Map<string, string>();
   for (const item of parsed.translations) {
-    if (typeof item.id === 'string' && typeof item.target === 'string') {
-      map.set(item.id, item.target);
+    if ((typeof item.id === 'string' || typeof item.id === 'number') && typeof item.target === 'string') {
+      const realId = indexToRealId.get(String(item.id).trim());
+      if (realId) {
+        map.set(realId, item.target);
+      }
     }
   }
 
-  return expectedIds
-    .filter((id) => map.has(id))
-    .map((id) => ({
-      id,
-      target: map.get(id) ?? '',
-    }));
+  const results: TranslatedItemResult[] = [];
+  for (const realId of indexToRealId.values()) {
+    if (map.has(realId)) {
+      results.push({
+        id: realId,
+        target: map.get(realId) ?? '',
+      });
+    }
+  }
+  return results;
 }
 
 async function translateWithOpenAI(req: TranslateBatchRequest): Promise<TranslatedItemResult[]> {
@@ -117,6 +153,8 @@ async function translateWithOpenAI(req: TranslateBatchRequest): Promise<Translat
     throw new Error('Chưa có OpenAI / ChatGPT API Key. Hãy nhập trong phần Cài đặt.');
   }
 
+  const { prompt, indexToRealId } = buildUserPromptWithShortIds(req.entries);
+
   const response = await fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
     headers: {
@@ -125,10 +163,11 @@ async function translateWithOpenAI(req: TranslateBatchRequest): Promise<Translat
     },
     body: JSON.stringify({
       model: req.model,
+      temperature: 0.25,
       response_format: { type: 'json_object' },
       messages: [
         { role: 'system', content: buildSystemPrompt(req) },
-        { role: 'user', content: buildUserPrompt(req.entries) },
+        { role: 'user', content: prompt },
       ],
     }),
   });
@@ -147,15 +186,13 @@ async function translateWithOpenAI(req: TranslateBatchRequest): Promise<Translat
     throw new Error('ChatGPT API không trả về nội dung dịch.');
   }
 
-  return parseTranslationsJson(
-    content,
-    req.entries.map((entry) => entry.id),
-  );
+  return parseTranslationsJson(content, indexToRealId);
 }
 
 async function callGeminiEndpoint(
   modelId: string,
   req: TranslateBatchRequest,
+  userPrompt: string,
   apiKey: string,
   oauthToken: string | null,
 ): Promise<{ ok: boolean; status: number; text: string }> {
@@ -182,10 +219,12 @@ async function callGeminiEndpoint(
       contents: [
         {
           role: 'user',
-          parts: [{ text: buildUserPrompt(req.entries) }],
+          parts: [{ text: userPrompt }],
         },
       ],
       generationConfig: {
+        temperature: 0.25,
+        maxOutputTokens: 8192,
         responseMimeType: 'application/json',
       },
     }),
@@ -241,10 +280,12 @@ async function translateWithGemini(
   let lastError = 'Gemini API không phản hồi.';
   let succeededRes: { ok: boolean; status: number; text: string } | null = null;
 
+  const { prompt, indexToRealId } = buildUserPromptWithShortIds(req.entries);
+
   for (const candidate of candidateOrder) {
     usedModel = candidate;
     try {
-      const res = await callGeminiEndpoint(candidate, req, apiKey, oauthToken);
+      const res = await callGeminiEndpoint(candidate, req, prompt, apiKey, oauthToken);
       if (res.ok) {
         succeededRes = res;
         break;
@@ -285,12 +326,19 @@ async function translateWithGemini(
   }
 
   return {
-    results: parseTranslationsJson(
-      rawText,
-      req.entries.map((entry) => entry.id),
-    ),
+    results: parseTranslationsJson(rawText, indexToRealId),
     usedModel,
   };
+}
+
+async function runSingleProviderBatch(
+  req: TranslateBatchRequest,
+): Promise<{ results: TranslatedItemResult[]; usedModel: string }> {
+  if (req.provider === 'chatgpt') {
+    const results = await translateWithOpenAI(req);
+    return { results, usedModel: req.model };
+  }
+  return translateWithGemini(req);
 }
 
 export async function translateEntriesWithAI(
@@ -308,19 +356,48 @@ export async function translateEntriesWithAI(
     throw new Error('Chưa chọn model AI cho dự án này.');
   }
 
-  if (req.provider === 'chatgpt') {
-    const results = await translateWithOpenAI(req);
-    return {
-      provider: req.provider,
-      model: req.model,
-      results,
-    };
+  const collected = new Map<string, string>();
+  const primary = await runSingleProviderBatch(req);
+  let activeModel = primary.usedModel;
+  for (const item of primary.results) {
+    if (item.target.trim().length > 0) {
+      collected.set(item.id, item.target);
+    }
   }
 
-  const { results, usedModel } = await translateWithGemini(req);
+  // Tự động bù các câu bị AI bỏ sót trong lô bằng cách tách nhỏ (tối đa 2 lượt bù)
+  for (const subBatchLimit of [6, 1]) {
+    const missing = req.entries.filter((entry) => !collected.has(entry.id));
+    if (missing.length === 0) break;
+
+    for (let i = 0; i < missing.length; i += subBatchLimit) {
+      const subSlice = missing.slice(i, i + subBatchLimit);
+      try {
+        const recovery = await runSingleProviderBatch({
+          ...req,
+          model: activeModel,
+          entries: subSlice,
+        });
+        activeModel = recovery.usedModel;
+        for (const item of recovery.results) {
+          if (item.target.trim().length > 0) {
+            collected.set(item.id, item.target);
+          }
+        }
+      } catch {
+        // Bỏ qua lỗi tạm thời của từng mảnh nhỏ để tránh làm mất các câu đã dịch
+      }
+    }
+  }
+
   return {
     provider: req.provider,
-    model: usedModel,
-    results,
+    model: activeModel,
+    results: req.entries
+      .filter((entry) => collected.has(entry.id))
+      .map((entry) => ({
+        id: entry.id,
+        target: collected.get(entry.id) ?? '',
+      })),
   };
 }

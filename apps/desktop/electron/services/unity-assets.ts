@@ -288,9 +288,22 @@ export function scanUnityMonoBehaviourStrings(
       const trimmed = text.trim();
       if (trimmed.length < 2 || !/[A-Za-z\u00C0-\u1EF9]/.test(trimmed)) continue;
       if (
-        /UnityEngine\.|Assembly-CSharp|Version=0\.0\.0\.0|PublicKeyToken=|mscorlib|\.dll|\.shader|\.prefab|\.mat|\.png|\.wav|http:\/\/|https:\/\//i.test(
+        /UnityEngine\.|Assembly-CSharp|Version=0\.0\.0\.0|PublicKeyToken=|mscorlib|\.dll|\.shader|\.prefab|\.mat|\.png|\.wav|\.wem|\.bnk|\.ogg|\.mp3|http:\/\/|https:\/\//i.test(
           trimmed,
         )
+      ) {
+        continue;
+      }
+
+      if (/^(?:true|false|null|undefined|nan|sfx|bgm|vo)$/i.test(trimmed)) {
+        continue;
+      }
+
+      if (
+        !trimmed.includes(' ') &&
+        (/^[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+$/.test(trimmed) ||
+          /^[{(]?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[)}]?$/i.test(trimmed) ||
+          /^[A-Za-z0-9_.-]+(?:[\\/][A-Za-z0-9_.-]+)+$/.test(trimmed))
       ) {
         continue;
       }

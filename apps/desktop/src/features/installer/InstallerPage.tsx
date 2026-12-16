@@ -37,7 +37,8 @@ export default function InstallerPage({
   const [selectedGameId, setSelectedGameId] = useState(games[0]?.id ?? '');
   const [selectedPackageId, setSelectedPackageId] = useState('');
   const [backupBeforeInstall, setBackupBeforeInstall] = useState(autoBackupEnabled);
-  const [activeAction, setActiveAction] = useState<'idle' | 'installing' | 'uninstalling'>('idle');
+  const [isInstalling, setIsInstalling] = useState(false);
+  const [isUninstalling, setIsUninstalling] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
   const [feedback, setFeedback] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
@@ -126,10 +127,10 @@ export default function InstallerPage({
   };
 
   const handleInstall = async () => {
-    if (!selectedGame || !chosenPackage || activeAction !== 'idle') return;
+    if (!selectedGame || !chosenPackage || isInstalling) return;
     setErrorMessage('');
     setFeedback('');
-    setActiveAction('installing');
+    setIsInstalling(true);
     try {
       const msg = await onInstallBuiltPackage(
         selectedGame.id,
@@ -142,22 +143,22 @@ export default function InstallerPage({
         error instanceof Error ? error.message : 'Không thể cài bản Việt hóa vào thư mục game.',
       );
     } finally {
-      setActiveAction('idle');
+      setIsInstalling(false);
     }
   };
 
   const handleUninstall = async () => {
-    if (!selectedGame || activeAction !== 'idle') return;
+    if (!selectedGame || isUninstalling) return;
     setErrorMessage('');
     setFeedback('');
-    setActiveAction('uninstalling');
+    setIsUninstalling(true);
     try {
       const msg = await onUninstallPatch(selectedGame.id);
       setFeedback(msg);
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : 'Không thể gỡ bản Việt hóa.');
     } finally {
-      setActiveAction('idle');
+      setIsUninstalling(false);
     }
   };
 
@@ -285,26 +286,33 @@ export default function InstallerPage({
               </div>
             </div>
 
-            <div className="workspace-actions-row" style={{ marginTop: 16 }}>
-              <Button
-                variant="primary"
-                loading={activeAction === 'installing'}
-                disabled={!chosenPackage || proxyBlockedByAntiCheat || activeAction !== 'idle'}
-                onClick={() => void handleInstall()}
-              >
-                {activeAction === 'installing' ? 'Đang cài đặt...' : 'Cài bản Việt hóa vào game'}
-              </Button>
-              {selectedGame.status === 'translated' && (
+            <div className="workspace-actions-row" style={{ marginTop: 16, gap: 12 }}>
+              <div style={{ display: 'inline-flex' }}>
                 <Button
-                  variant="danger"
-                  loading={activeAction === 'uninstalling'}
-                  disabled={activeAction !== 'idle'}
-                  onClick={() => void handleUninstall()}
+                  key="installer-install-btn"
+                  type="button"
+                  variant="primary"
+                  loading={isInstalling}
+                  disabled={!chosenPackage || proxyBlockedByAntiCheat}
+                  onClick={() => void handleInstall()}
                 >
-                  {activeAction === 'uninstalling'
-                    ? 'Đang gỡ bản Việt hóa...'
-                    : 'Gỡ bản Việt hóa (về nguyên bản)'}
+                  {isInstalling ? 'Đang cài đặt...' : 'Cài bản Việt hóa vào game'}
                 </Button>
+              </div>
+              {selectedGame.status === 'translated' && (
+                <div style={{ display: 'inline-flex' }}>
+                  <Button
+                    key="installer-uninstall-btn"
+                    type="button"
+                    variant="danger"
+                    loading={isUninstalling}
+                    onClick={() => void handleUninstall()}
+                  >
+                    {isUninstalling
+                      ? 'Đang gỡ bản Việt hóa...'
+                      : 'Gỡ bản Việt hóa (về nguyên bản)'}
+                  </Button>
+                </div>
               )}
             </div>
             {proxyBlockedByAntiCheat && (
