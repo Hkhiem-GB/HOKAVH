@@ -1464,6 +1464,8 @@ async function extractUnrealEngineText(
 
   // 2. Quét các tệp .pak của Unreal Engine để tìm .locres hoặc tệp văn bản (.json/.csv/.po/.ini)
   const { pakFiles, hasIoStore } = await collectUnrealPakFiles(gamePath);
+  const pakSummaries: string[] = [];
+
   for (const pakPath of pakFiles) {
     const scan = await readUnrealPakIndex(pakPath);
     if (scan.error) {
@@ -1472,6 +1474,12 @@ async function extractUnrealEngineText(
     }
 
     const locresEntries = scan.entries.filter((e) => e.path.toLowerCase().endsWith('.locres'));
+    const uassetCount = scan.entries.filter((e) => /\.(uasset|uexp)$/i.test(e.path)).length;
+    const codecs = scan.compressionMethods.filter((c) => c && c !== 'None').join(', ') || 'None';
+    pakSummaries.push(
+      `${basename(pakPath)} (v${scan.version}, ${scan.entries.length} mục, nén: ${codecs}, .locres: ${locresEntries.length}, .uasset/.uexp: ${uassetCount})`,
+    );
+
     const preferredPakLocres = locresEntries.filter((e) => isPreferredEnglishLocresPath(e.path));
     const chosenLocres = preferredPakLocres.length > 0 ? preferredPakLocres : locresEntries;
 
@@ -1536,6 +1544,12 @@ async function extractUnrealEngineText(
   }
 
   const reasons: string[] = [];
+  if (pakFiles.length === 0) {
+    reasons.push('Không tìm thấy tệp .pak nào trong Content/Paks');
+  }
+  if (pakSummaries.length > 0) {
+    reasons.push(`Đã quét: ${pakSummaries.slice(0, 2).join('; ')}`);
+  }
   if (diagnostics.length > 0) {
     reasons.push(diagnostics.slice(0, 2).join(' · '));
   }
@@ -1548,8 +1562,8 @@ async function extractUnrealEngineText(
     scannedFiles: allFiles,
     note:
       reasons.length > 0
-        ? `Không giải mã được dữ liệu hội thoại trong Unreal Engine (${reasons.join(' | ')}). Bạn vẫn có thể nạp dữ liệu mẫu trong Trình biên tập để kiểm tra quy trình dịch AI.`
-        : 'Không tìm thấy tệp .locres hay tệp ngôn ngữ mở trong .pak / thư mục game Unreal Engine này (game có thể đặt thoại bên trong .uasset hoặc dùng nén Oodle/mã hóa AES). Bạn vẫn có thể nạp dữ liệu mẫu trong Trình biên tập.',
+        ? `Chưa trích xuất được văn bản Unreal Engine (${reasons.join(' | ')}). Game chưa có tệp .locres rời mà đặt chữ trực tiếp trong .uasset/.uexp hoặc gói IoStore/nén riêng — bạn vẫn có thể nạp dữ liệu mẫu trong Trình biên tập.`
+        : 'Không tìm thấy tệp .locres hay tệp ngôn ngữ mở trong .pak / thư mục game Unreal Engine này. Bạn vẫn có thể nạp dữ liệu mẫu trong Trình biên tập.',
   };
 }
 

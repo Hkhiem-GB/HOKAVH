@@ -495,6 +495,15 @@ function decodeEncodedPakEntry(
   };
 }
 
+function joinPakPath(...parts: string[]): string {
+  return parts
+    .map((p) => p.replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''))
+    .filter(Boolean)
+    .join('/')
+    .replace(/^(?:\.\.\/)+/, '')
+    .replace(/\/+/g, '/');
+}
+
 export async function readUnrealPakIndex(pakPath: string): Promise<PakScanResult> {
   let handle: Awaited<ReturnType<typeof open>> | null = null;
   try {
@@ -637,9 +646,7 @@ export async function readUnrealPakIndex(pakPath: string): Promise<PakScanResult
           for (let f = 0; f < fileCount; f += 1) {
             const fileName = dr.readFString();
             const encodedOffset = dr.readI32();
-            const joinedPath = `${mountPoint}${dirName}${fileName}`
-              .replace(/^(?:\.\.\/)+/, '')
-              .replace(/\/+/g, '/');
+            const joinedPath = joinPakPath(mountPoint, dirName, fileName);
 
             if (encodedOffset >= 0 && encodedOffset < encodedBuf.length) {
               const decoded = decodeEncodedPakEntry(encodedBuf, encodedOffset, compressionMethods, version);
@@ -648,14 +655,22 @@ export async function readUnrealPakIndex(pakPath: string): Promise<PakScanResult
             }
           }
         }
+      } else if (hasFullDirIndex === 0 && numEntries > 0) {
+        return {
+          pakPath,
+          version,
+          mountPoint,
+          encryptedIndex: false,
+          compressionMethods,
+          entries: [],
+          error: `Tệp .pak v${version} (${numEntries} mục) đã cắt bỏ FullDirectoryIndex (chỉ còn PathHashIndex).`,
+        };
       }
     } else {
       for (let i = 0; i < numEntries && r.remaining() > 0; i += 1) {
         const relName = r.readFString();
         const meta = readLegacyPakEntry(r, version, compressionMethods);
-        const joinedPath = `${mountPoint}${relName}`
-          .replace(/^(?:\.\.\/)+/, '')
-          .replace(/\/+/g, '/');
+        const joinedPath = joinPakPath(mountPoint, relName);
         entries.push({
           path: joinedPath,
           ...meta,
@@ -805,11 +820,21 @@ export function buildUncompressedUnrealPakBuffer(
 }
 
 export async function findUnrealContentBaseDir(gamePath: string): Promise<string> {
-  if (existsSync(join(gamePath, 'Content'))) {
+  if (existsSync(join(gamePath, 'Content', 'Paks'))) {
     return gamePath;
   }
   try {
     const entries = await readdir(gamePath, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const sub = join(gamePath, entry.name);
+      if (existsSync(join(sub, 'Content', 'Paks'))) {
+        return sub;
+      }
+    }
+    if (existsSync(join(gamePath, 'Content'))) {
+      return gamePath;
+    }
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       const sub = join(gamePath, entry.name);
@@ -829,27 +854,54 @@ export async function collectUnrealPakFiles(gamePath: string): Promise<{
   hasIoStore: boolean;
 }> {
   const contentBaseDir = await findUnrealContentBaseDir(gamePath);
-  const paksDir = join(contentBaseDir, 'Content', 'Paks');
-  const pakFiles: string[] = [];
-  let hasIoStore = false;
-
-  if (!existsSync(paksDir)) {
-    return { contentBaseDir, pakFiles, hasIoStore };
-  }
+  const candidatePaksDirs = new Set<string>([
+    join(contentBaseDir, 'Content', 'Paks'),
+    join(gamePath, 'Content', 'Paks'),
+  ]);
 
   try {
-    const items = await readdir(paksDir, { withFileTypes: true });
-    for (const item of items) {
-      if (!item.isFile()) continue;
-      const lower = item.name.toLowerCase();
-      if (lower.endsWith('.pak') && !/^hokavh_/i.test(lower)) {
-        pakFiles.push(join(paksDir, item.name));
-      } else if (lower.endsWith('.utoc') || lower.endsWith('.ucas')) {
-        hasIoStore = true;
+    const rootItems = await readdir(gamePath, { withFileTypes: true });
+    for (const item of rootItems) {
+      if (item.isDirectory()) {
+        candidatePaksDirs.add(join(gamePath, item.name, 'Content', 'Paks'));
       }
     }
   } catch {
-    // Bỏ qua lỗi đọc thư mục Paks
+    // Bỏ qua
+  }
+
+  const pakFiles: string[] = [];
+  const seenPaks = new Set<string>();
+  let hasIoStore = false;
+
+  const scanPaksDir = async (dir: string, depth: number) => {
+    if (depth > 2 || !existsSync(dir)) return;
+    try {
+      const items = await readdir(dir, { withFileTypes: true });
+      for (const item of items) {
+        const full = join(dir, item.name);
+        if (item.isDirectory()) {
+          if (item.name === '~mods') continue;
+          await scanPaksDir(full, depth + 1);
+        } else if (item.isFile()) {
+          const lower = item.name.toLowerCase();
+          if (lower.endsWith('.pak') && !/^hokavh_/i.test(lower)) {
+            if (!seenPaks.has(full.toLowerCase())) {
+              seenPaks.add(full.toLowerCase());
+              pakFiles.push(full);
+            }
+          } else if (lower.endsWith('.utoc') || lower.endsWith('.ucas')) {
+            hasIoStore = true;
+          }
+        }
+      }
+    } catch {
+      // Bỏ qua lỗi đọc thư mục Paks
+    }
+  };
+
+  for (const paksDir of candidatePaksDirs) {
+    await scanPaksDir(paksDir, 0);
   }
 
   return { contentBaseDir, pakFiles, hasIoStore };
