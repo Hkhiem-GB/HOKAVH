@@ -1,12 +1,27 @@
 import { app, BrowserWindow, shell } from 'electron';
 import { execFile, spawn } from 'node:child_process';
-import { createWriteStream, existsSync } from 'node:fs';
-import { cp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import * as nodeFs from 'node:fs';
+import { createWriteStream } from 'node:fs';
+import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { getEnvConfig } from './env';
 
 const execFileAsync = promisify(execFile);
+const nodeRequire = createRequire(import.meta.url);
+
+/**
+ * Electron mặc định vá `fs` để coi tệp `.asar` như thư mục ảo, khiến `rm` / `cp` trên `.asar` lỗi hoặc bị kẹt lại.
+ * Luôn dùng `original-fs` (nếu có) cho các thao tác tệp `.asar` khi hot-update.
+ */
+function getRawFs(): typeof nodeFs {
+  try {
+    return nodeRequire('original-fs') as typeof nodeFs;
+  } catch {
+    return nodeFs;
+  }
+}
 
 export type AppUpdateCheckResult = {
   currentVersion: string;
@@ -71,7 +86,7 @@ async function canUseHotUpdate(): Promise<boolean> {
   }
 
   const resourcesDir = process.resourcesPath;
-  if (!resourcesDir || !existsSync(join(resourcesDir, 'app.asar'))) {
+  if (!resourcesDir || !getRawFs().existsSync(join(resourcesDir, 'app.asar'))) {
     return false;
   }
 
@@ -440,9 +455,22 @@ function exitQuicklyForUpdate(): void {
   }, 80);
 }
 
+async function cleanupOldStagingDirs(updateDir: string): Promise<void> {
+  const rawFs = getRawFs();
+  const entries = await readdir(updateDir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (entry.isDirectory() && /^staged(?:-\d+-\d+)?$/i.test(entry.name)) {
+      await rawFs.promises
+        .rm(join(updateDir, entry.name), { recursive: true, force: true })
+        .catch(() => undefined);
+    }
+  }
+}
+
 async function extractZipOnWindows(archivePath: string, destinationDir: string): Promise<void> {
-  await rm(destinationDir, { recursive: true, force: true }).catch(() => undefined);
-  await mkdir(destinationDir, { recursive: true });
+  const rawFs = getRawFs();
+  await rawFs.promises.rm(destinationDir, { recursive: true, force: true }).catch(() => undefined);
+  await mkdir(dirname(destinationDir), { recursive: true });
 
   const src = escapePowerShellSingleQuoted(archivePath);
   const dst = escapePowerShellSingleQuoted(destinationDir);
@@ -453,7 +481,7 @@ async function extractZipOnWindows(archivePath: string, destinationDir: string):
       '-ExecutionPolicy',
       'Bypass',
       '-Command',
-      `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${src}', '${dst}')`,
+      `if (Test-Path -LiteralPath '${dst}') { Remove-Item -LiteralPath '${dst}' -Recurse -Force }; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${src}', '${dst}')`,
     ],
     { windowsHide: true },
   );
@@ -499,6 +527,7 @@ export async function downloadAndInstallUpdate(
   );
 
   if (isHotPatch) {
+    const rawFs = getRawFs();
     onProgress?.({
       phase: 'downloading',
       percent: 94,
@@ -507,95 +536,106 @@ export async function downloadAndInstallUpdate(
       message: 'Đang giải nén & chuẩn bị tệp sẵn sàng...',
     });
 
-    const stageDir = join(updateDir, 'staged');
+    await cleanupOldStagingDirs(updateDir);
+    const stageDir = join(updateDir, `staged-${Date.now()}-${process.pid}`);
     await extractZipOnWindows(destPath, stageDir);
 
-    const manifestPath = join(stageDir, 'hotupdate-manifest.json');
-    if (existsSync(manifestPath)) {
-      const manifestRaw = await readFile(manifestPath, 'utf8');
-      const manifest = JSON.parse(manifestRaw.replace(/^\uFEFF/, '')) as HotUpdateManifest;
-      if (
-        manifest.electronVersion &&
-        manifest.electronVersion !== process.versions.electron
-      ) {
-        await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
-        await rm(destPath, { force: true }).catch(() => undefined);
-        if (fallbackUrl) {
-          onProgress?.({
-            phase: 'downloading',
-            percent: 0,
-            downloadedBytes: 0,
-            totalBytes: 0,
-            message: 'Nhân ứng dụng thay đổi, đang tải bộ cài đầy đủ...',
-          });
-          return downloadAndInstallUpdate(fallbackUrl, onProgress, null);
+    try {
+      const manifestPath = join(stageDir, 'hotupdate-manifest.json');
+      if (rawFs.existsSync(manifestPath)) {
+        const manifestRaw = await readFile(manifestPath, 'utf8');
+        const manifest = JSON.parse(manifestRaw.replace(/^\uFEFF/, '')) as HotUpdateManifest;
+        if (
+          manifest.electronVersion &&
+          manifest.electronVersion !== process.versions.electron
+        ) {
+          await rawFs.promises.rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
+          await rm(destPath, { force: true }).catch(() => undefined);
+          if (fallbackUrl) {
+            onProgress?.({
+              phase: 'downloading',
+              percent: 0,
+              downloadedBytes: 0,
+              totalBytes: 0,
+              message: 'Nhân ứng dụng thay đổi, đang tải bộ cài đầy đủ...',
+            });
+            return downloadAndInstallUpdate(fallbackUrl, onProgress, null);
+          }
+          throw new Error('Phiên bản mới yêu cầu cài lại từ bộ cài đầy đủ trên GitHub Releases.');
         }
-        throw new Error('Phiên bản mới yêu cầu cài lại từ bộ cài đầy đủ trên GitHub Releases.');
       }
+
+      const extractedAsar = join(stageDir, 'app.asar');
+      if (!rawFs.existsSync(extractedAsar)) {
+        throw new Error('Gói cập nhật nhanh không hợp lệ (thiếu app.asar).');
+      }
+
+      onProgress?.({
+        phase: 'downloading',
+        percent: 98,
+        downloadedBytes,
+        totalBytes,
+        message: 'Đang chép sẵn vào thư mục cài đặt...',
+      });
+
+      const resourcesDir = process.resourcesPath;
+      const stagedAsarOnSameDrive = join(resourcesDir, '.hokavh-new-app.asar');
+      await rawFs.promises.rm(stagedAsarOnSameDrive, { force: true }).catch(() => undefined);
+      await rawFs.promises.copyFile(extractedAsar, stagedAsarOnSameDrive);
+
+      // Overlay DLL không bị khóa bởi HOKAVH.exe -> cập nhật luôn trước khi thoát app
+      const extractedOverlay = join(stageDir, 'overlay');
+      if (rawFs.existsSync(extractedOverlay)) {
+        await rawFs.promises
+          .cp(extractedOverlay, join(resourcesDir, 'overlay'), {
+            recursive: true,
+            force: true,
+          })
+          .catch(() => undefined);
+      }
+
+      const extractedUnpacked = join(stageDir, 'app.asar.unpacked');
+      let stagedUnpackedOnSameDrive = '';
+      if (rawFs.existsSync(extractedUnpacked)) {
+        stagedUnpackedOnSameDrive = join(resourcesDir, '.hokavh-new-unpacked');
+        await rawFs.promises
+          .rm(stagedUnpackedOnSameDrive, { recursive: true, force: true })
+          .catch(() => undefined);
+        await rawFs.promises.cp(extractedUnpacked, stagedUnpackedOnSameDrive, {
+          recursive: true,
+          force: true,
+        });
+      }
+
+      await rm(destPath, { force: true }).catch(() => undefined);
+
+      onProgress?.({
+        phase: 'installing',
+        percent: 100,
+        downloadedBytes,
+        totalBytes,
+        message: 'Đang ghi đè tức thì và khởi động lại HOKAVH...',
+      });
+
+      const cmdPath = join(updateDir, 'apply-hotupdate.cmd');
+      const cmdContent = buildFastHotSwapCmd({
+        targetPid: process.pid,
+        stagedAsarPath: stagedAsarOnSameDrive,
+        targetAsarPath: join(resourcesDir, 'app.asar'),
+        stagedUnpackedDir: stagedUnpackedOnSameDrive,
+        targetUnpackedDir: join(resourcesDir, 'app.asar.unpacked'),
+        currentExePath: process.execPath,
+        installDirPath: dirname(process.execPath),
+      });
+
+      await writeFile(cmdPath, cmdContent, 'utf8');
+      spawnDetachedCmd(cmdPath);
+
+      exitQuicklyForUpdate();
+      return { started: true, filePath: stagedAsarOnSameDrive };
+    } finally {
+      await rawFs.promises.rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
     }
-
-    const extractedAsar = join(stageDir, 'app.asar');
-    if (!existsSync(extractedAsar)) {
-      throw new Error('Gói cập nhật nhanh không hợp lệ (thiếu app.asar).');
-    }
-
-    onProgress?.({
-      phase: 'downloading',
-      percent: 98,
-      downloadedBytes,
-      totalBytes,
-      message: 'Đang chép sẵn vào thư mục cài đặt...',
-    });
-
-    const resourcesDir = process.resourcesPath;
-    const stagedAsarOnSameDrive = join(resourcesDir, '.hokavh-new-app.asar');
-    await rm(stagedAsarOnSameDrive, { force: true }).catch(() => undefined);
-    await cp(extractedAsar, stagedAsarOnSameDrive, { force: true });
-
-    // Overlay DLL không bị khóa bởi HOKAVH.exe -> cập nhật luôn trước khi thoát app
-    const extractedOverlay = join(stageDir, 'overlay');
-    if (existsSync(extractedOverlay)) {
-      await cp(extractedOverlay, join(resourcesDir, 'overlay'), {
-        recursive: true,
-        force: true,
-      }).catch(() => undefined);
-    }
-
-    const extractedUnpacked = join(stageDir, 'app.asar.unpacked');
-    let stagedUnpackedOnSameDrive = '';
-    if (existsSync(extractedUnpacked)) {
-      stagedUnpackedOnSameDrive = join(resourcesDir, '.hokavh-new-unpacked');
-      await rm(stagedUnpackedOnSameDrive, { recursive: true, force: true }).catch(() => undefined);
-      await cp(extractedUnpacked, stagedUnpackedOnSameDrive, { recursive: true, force: true });
-    }
-
-    await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
-    await rm(destPath, { force: true }).catch(() => undefined);
-
-    onProgress?.({
-      phase: 'installing',
-      percent: 100,
-      downloadedBytes,
-      totalBytes,
-      message: 'Đang ghi đè tức thì và khởi động lại HOKAVH...',
-    });
-
-    const cmdPath = join(updateDir, 'apply-hotupdate.cmd');
-    const cmdContent = buildFastHotSwapCmd({
-      targetPid: process.pid,
-      stagedAsarPath: stagedAsarOnSameDrive,
-      targetAsarPath: join(resourcesDir, 'app.asar'),
-      stagedUnpackedDir: stagedUnpackedOnSameDrive,
-      targetUnpackedDir: join(resourcesDir, 'app.asar.unpacked'),
-      currentExePath: process.execPath,
-      installDirPath: dirname(process.execPath),
-    });
-
-    await writeFile(cmdPath, cmdContent, 'utf8');
-    spawnDetachedCmd(cmdPath);
-
-    exitQuicklyForUpdate();
-    return { started: true, filePath: stagedAsarOnSameDrive };
   }
 
   onProgress?.({
@@ -614,7 +654,7 @@ export async function downloadAndInstallUpdate(
       const stagedPortable = join(dirname(portableExe), `.hokavh-new-${basename(portableExe)}`);
       let finalStagePath = destPath;
       try {
-        await cp(destPath, stagedPortable, { force: true });
+        await getRawFs().promises.copyFile(destPath, stagedPortable);
         await rm(destPath, { force: true }).catch(() => undefined);
         finalStagePath = stagedPortable;
       } catch {
