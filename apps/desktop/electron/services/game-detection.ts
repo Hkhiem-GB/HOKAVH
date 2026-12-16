@@ -1172,16 +1172,11 @@ async function detectUnreal(
     }
   }
 
-  if (!uprojectEntry && (!binariesDirectory || !contentDirectory)) return null;
+  if (!uprojectEntry && !contentDirectory) return null;
 
-  const hasWin64 = binariesDirectory
-    ? (await readDirectory(join(unrealBasePath, binariesDirectory.name))).some(
-        (entry) => entry.isDirectory && entry.name.toLowerCase() === 'win64',
-      )
-    : false;
-
+  const hasBinariesDir = Boolean(binariesDirectory);
   const hasPaks = contentDirectory ? await hasUnrealPaks(unrealBasePath) : false;
-  if (!uprojectEntry && !hasWin64 && !hasPaks) return null;
+  if (!uprojectEntry && !hasPaks && !hasBinariesDir) return null;
 
   let uprojectName = '';
   let engineAssoc = '';
@@ -1222,7 +1217,11 @@ async function hasUnrealPaks(rootPath: string): Promise<boolean> {
   if (!paksDirectory) return false;
 
   const pakEntries = await readDirectory(join(contentPath, paksDirectory.name));
-  return pakEntries.some((entry) => entry.isFile && extname(entry.name).toLowerCase() === '.pak');
+  return pakEntries.some((entry) => {
+    if (!entry.isFile) return false;
+    const ext = extname(entry.name).toLowerCase();
+    return ext === '.pak' || ext === '.utoc' || ext === '.ucas';
+  });
 }
 
 async function findLocalDiskImage(
@@ -1380,20 +1379,53 @@ export async function detectGame(
     }
   }
 
-  const detectors = [
-    () => detectRenPy(rootPath, entries),
-    () => detectRpgMaker(rootPath, entries),
-    () => detectGodot(rootPath, entries),
-    () => detectUnity(rootPath, entries),
-    () => detectUnreal(rootPath, entries),
-  ];
+  const detectOnPath = async (
+    targetPath: string,
+    targetEntries: DirectoryEntry[],
+  ): Promise<GameDetectionResult | null> => {
+    const detectors = [
+      () => detectRenPy(targetPath, targetEntries),
+      () => detectRpgMaker(targetPath, targetEntries),
+      () => detectGodot(targetPath, targetEntries),
+      () => detectUnity(targetPath, targetEntries),
+      () => detectUnreal(targetPath, targetEntries),
+    ];
 
-  let engineResult: GameDetectionResult | null = null;
-  for (const detector of detectors) {
-    const result = await detector();
-    if (result) {
-      engineResult = result;
-      break;
+    for (const detector of detectors) {
+      const result = await detector();
+      if (result) {
+        return { ...result, path: rootPath };
+      }
+    }
+    return null;
+  };
+
+  let engineResult: GameDetectionResult | null = await detectOnPath(rootPath, entries);
+
+  // Hỗ trợ thư mục game crack có launcher ở gốc và dữ liệu game nằm sâu thêm 1 thư mục con
+  if (!engineResult) {
+    const skipSubdirs = new Set([
+      '_commonredist',
+      'commonredist',
+      'redist',
+      'directx',
+      'steam_settings',
+      'goldberg',
+      'gse',
+      'crack',
+      'saved',
+      'logs',
+      'engine',
+    ]);
+    for (const entry of entries) {
+      if (!entry.isDirectory || skipSubdirs.has(entry.name.toLowerCase())) continue;
+      const subPath = join(rootPath, entry.name);
+      const subEntries = await readDirectory(subPath);
+      const subDetected = await detectOnPath(subPath, subEntries);
+      if (subDetected) {
+        engineResult = subDetected;
+        break;
+      }
     }
   }
 

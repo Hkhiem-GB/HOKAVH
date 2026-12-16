@@ -150,6 +150,200 @@ function writeUtf8FString(text: string): Buffer {
   return out;
 }
 
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let j = 0; j < 8; j += 1) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+/**
+ * Tính FCrc::StrCrc32 chuẩn của Unreal Engine (case-sensitive, 4 byte cho mỗi code point / TCHAR).
+ */
+export function unrealStrCrc32(text: string): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charCodeAt(i);
+    crc = (crc >>> 8) ^ CRC32_TABLE[(crc ^ (ch & 0xff)) & 0xff]!;
+    crc = (crc >>> 8) ^ CRC32_TABLE[(crc ^ ((ch >>> 8) & 0xff)) & 0xff]!;
+    crc = (crc >>> 8) ^ CRC32_TABLE[crc & 0xff]!;
+    crc = (crc >>> 8) ^ CRC32_TABLE[crc & 0xff]!;
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+export function buildLocresV2Buffer(
+  entries: Array<{ namespace: string; key: string; source: string; target: string }>,
+): Buffer {
+  const nsMap = new Map<string, Array<{ key: string; sourceHash: number; strIdx: number }>>();
+  const uniqueStrings: string[] = [];
+  const refCounts: number[] = [];
+  const strToIdx = new Map<string, number>();
+
+  const intern = (text: string): number => {
+    const existing = strToIdx.get(text);
+    if (existing !== undefined) {
+      refCounts[existing] = (refCounts[existing] ?? 0) + 1;
+      return existing;
+    }
+    const idx = uniqueStrings.length;
+    uniqueStrings.push(text);
+    refCounts.push(1);
+    strToIdx.set(text, idx);
+    return idx;
+  };
+
+  let totalEntries = 0;
+  for (const item of entries) {
+    if (!item.key) continue;
+    const strIdx = intern(item.target);
+    const list = nsMap.get(item.namespace) ?? [];
+    list.push({
+      key: item.key,
+      sourceHash: unrealStrCrc32(item.source),
+      strIdx,
+    });
+    nsMap.set(item.namespace, list);
+    totalEntries += 1;
+  }
+
+  const keyBlockParts: Buffer[] = [];
+  const entriesCountBuf = Buffer.alloc(4);
+  entriesCountBuf.writeUInt32LE(totalEntries, 0);
+  keyBlockParts.push(entriesCountBuf);
+
+  const nsCountBuf = Buffer.alloc(4);
+  nsCountBuf.writeUInt32LE(nsMap.size, 0);
+  keyBlockParts.push(nsCountBuf);
+
+  for (const [ns, list] of nsMap.entries()) {
+    const nsHashBuf = Buffer.alloc(4);
+    nsHashBuf.writeUInt32LE(unrealStrCrc32(ns), 0);
+    keyBlockParts.push(nsHashBuf, writeFString(ns));
+
+    const keyCountBuf = Buffer.alloc(4);
+    keyCountBuf.writeUInt32LE(list.length, 0);
+    keyBlockParts.push(keyCountBuf);
+
+    for (const item of list) {
+      const keyHashBuf = Buffer.alloc(4);
+      keyHashBuf.writeUInt32LE(unrealStrCrc32(item.key), 0);
+      const srcHashBuf = Buffer.alloc(4);
+      srcHashBuf.writeUInt32LE(item.sourceHash >>> 0, 0);
+      const idxBuf = Buffer.alloc(4);
+      idxBuf.writeInt32LE(item.strIdx, 0);
+      keyBlockParts.push(keyHashBuf, writeFString(item.key), srcHashBuf, idxBuf);
+    }
+  }
+
+  const keyBlock = Buffer.concat(keyBlockParts);
+  const strArrayOffset = 25 + keyBlock.length;
+
+  const headerBuf = Buffer.alloc(25, 0);
+  LOCRES_MAGIC.copy(headerBuf, 0);
+  headerBuf.writeUInt8(2, 16);
+  headerBuf.writeBigInt64LE(BigInt(strArrayOffset), 17);
+
+  const strArrayParts: Buffer[] = [];
+  const strCountBuf = Buffer.alloc(4);
+  strCountBuf.writeUInt32LE(uniqueStrings.length, 0);
+  strArrayParts.push(strCountBuf);
+
+  for (let i = 0; i < uniqueStrings.length; i += 1) {
+    const refBuf = Buffer.alloc(4);
+    refBuf.writeInt32LE(refCounts[i] ?? 1, 0);
+    strArrayParts.push(writeFString(uniqueStrings[i]!), refBuf);
+  }
+
+  return Buffer.concat([headerBuf, keyBlock, ...strArrayParts]);
+}
+
+function tryReadFStringAt(
+  buf: Buffer,
+  offset: number,
+  maxBytes = 32768,
+): { value: string; nextOffset: number } | null {
+  if (offset < 0 || offset + 4 > buf.length) return null;
+  const len = buf.readInt32LE(offset);
+  if (len === 0) {
+    return { value: '', nextOffset: offset + 4 };
+  }
+  if (len > 0) {
+    if (len > maxBytes || offset + 4 + len > buf.length) return null;
+    const raw = buf.subarray(offset + 4, offset + 4 + len);
+    if (raw[len - 1] !== 0) return null;
+    const strBytes = raw.subarray(0, len - 1);
+    if (strBytes.includes(0)) return null;
+    return { value: strBytes.toString('utf8'), nextOffset: offset + 4 + len };
+  }
+  const charCount = -len;
+  const byteCount = charCount * 2;
+  if (byteCount > maxBytes || offset + 4 + byteCount > buf.length) return null;
+  const raw = buf.subarray(offset + 4, offset + 4 + byteCount);
+  if (byteCount < 2 || raw[byteCount - 2] !== 0 || raw[byteCount - 1] !== 0) return null;
+  return { value: raw.subarray(0, byteCount - 2).toString('utf16le'), nextOffset: offset + 4 + byteCount };
+}
+
+/**
+ * Quét trực tiếp các bản ghi FText (ETextHistoryType::Base = 0) bên trong tệp nhị phân .uexp / .uasset.
+ * Cấu trúc nhị phân: [uint32 Flags <= 63][int8 HistoryType=0][FString Namespace][FString 32-hex GUID Key][FString SourceString]
+ */
+export function extractUnrealFTextEntries(
+  buf: Buffer,
+): Array<{ namespace: string; key: string; text: string }> {
+  const results: Array<{ namespace: string; key: string; text: string }> = [];
+  if (buf.length < 48) return results;
+
+  const seenKeys = new Set<string>();
+  const guidRe = /^[0-9A-F]{32}$/i;
+
+  for (let i = 4; i + 44 <= buf.length; i += 1) {
+    // Khớp HistoryType = 0 và Namespace rỗng/ngắn + Key là GUID 32 hex
+    if (buf[i] !== 0) continue;
+    const flags = buf.readUInt32LE(i - 4);
+    if ((flags & ~0x3f) !== 0) continue;
+
+    const nsRes = tryReadFStringAt(buf, i + 1, 128);
+    if (!nsRes) continue;
+    if (nsRes.value && !/^[\x20-\x7e]+$/.test(nsRes.value)) continue;
+
+    const keyRes = tryReadFStringAt(buf, nsRes.nextOffset, 96);
+    if (!keyRes || !guidRe.test(keyRes.value)) continue;
+
+    const srcRes = tryReadFStringAt(buf, keyRes.nextOffset, 32768);
+    if (!srcRes || !srcRes.value.trim()) continue;
+
+    // Loại bỏ chuỗi chứa ký tự điều khiển nhị phân
+    let hasBadCtrl = false;
+    for (let c = 0; c < srcRes.value.length; c += 1) {
+      const code = srcRes.value.charCodeAt(c);
+      if (code < 32 && code !== 9 && code !== 10 && code !== 13) {
+        hasBadCtrl = true;
+        break;
+      }
+    }
+    if (hasBadCtrl) continue;
+
+    const uniq = `${nsRes.value}::${keyRes.value}`;
+    if (!seenKeys.has(uniq)) {
+      seenKeys.add(uniq);
+      results.push({
+        namespace: nsRes.value,
+        key: keyRes.value,
+        text: srcRes.value,
+      });
+    }
+    i = srcRes.nextOffset - 1;
+  }
+
+  return results;
+}
+
 export function parseLocresBuffer(buf: Buffer): ParsedLocres | null {
   if (buf.length < 4) return null;
 
@@ -832,6 +1026,19 @@ export async function findUnrealContentBaseDir(gamePath: string): Promise<string
         return sub;
       }
     }
+    // Hỗ trợ thư mục game crack lồng thêm 1 cấp wrapper launcher bên ngoài
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const sub = join(gamePath, entry.name);
+      const nestedEntries = await readdir(sub, { withFileTypes: true }).catch(() => []);
+      for (const nested of nestedEntries) {
+        if (!nested.isDirectory()) continue;
+        const nestedSub = join(sub, nested.name);
+        if (existsSync(join(nestedSub, 'Content', 'Paks'))) {
+          return nestedSub;
+        }
+      }
+    }
     if (existsSync(join(gamePath, 'Content'))) {
       return gamePath;
     }
@@ -862,8 +1069,14 @@ export async function collectUnrealPakFiles(gamePath: string): Promise<{
   try {
     const rootItems = await readdir(gamePath, { withFileTypes: true });
     for (const item of rootItems) {
-      if (item.isDirectory()) {
-        candidatePaksDirs.add(join(gamePath, item.name, 'Content', 'Paks'));
+      if (!item.isDirectory()) continue;
+      const sub = join(gamePath, item.name);
+      candidatePaksDirs.add(join(sub, 'Content', 'Paks'));
+      const nestedItems = await readdir(sub, { withFileTypes: true }).catch(() => []);
+      for (const nested of nestedItems) {
+        if (nested.isDirectory()) {
+          candidatePaksDirs.add(join(sub, nested.name, 'Content', 'Paks'));
+        }
       }
     }
   } catch {
@@ -907,26 +1120,41 @@ export async function collectUnrealPakFiles(gamePath: string): Promise<{
   return { contentBaseDir, pakFiles, hasIoStore };
 }
 
-export async function findLooseLocresFiles(gamePath: string): Promise<string[]> {
+export async function findLooseUnrealFilesByExt(
+  rootDir: string,
+  extensions: string[],
+  maxDepth = 6,
+): Promise<string[]> {
   const found: string[] = [];
+  const extSet = new Set(extensions.map((e) => e.toLowerCase()));
   const walk = async (dir: string, depth: number) => {
-    if (depth > 6) return;
+    if (depth > maxDepth) return;
     try {
       const items = await readdir(dir, { withFileTypes: true });
       for (const item of items) {
         const full = join(dir, item.name);
         if (item.isDirectory()) {
           await walk(full, depth + 1);
-        } else if (item.isFile() && item.name.toLowerCase().endsWith('.locres')) {
-          found.push(full);
+        } else if (item.isFile()) {
+          const lower = item.name.toLowerCase();
+          for (const ext of extSet) {
+            if (lower.endsWith(ext)) {
+              found.push(full);
+              break;
+            }
+          }
         }
       }
     } catch {
       // Bỏ qua
     }
   };
-  await walk(gamePath, 0);
+  await walk(rootDir, 0);
   return found;
+}
+
+export async function findLooseLocresFiles(gamePath: string): Promise<string[]> {
+  return findLooseUnrealFilesByExt(gamePath, ['.locres'], 6);
 }
 
 export async function readLooseFileBuffer(filePath: string): Promise<Buffer> {

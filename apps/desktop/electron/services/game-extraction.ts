@@ -8,8 +8,10 @@ import {
 } from './unity-assets';
 import {
   collectUnrealPakFiles,
+  extractUnrealFTextEntries,
   extractUnrealPakEntryData,
   findLooseLocresFiles,
+  findLooseUnrealFilesByExt,
   getPakFileLabel,
   isPreferredEnglishLocresPath,
   parseLocresBuffer,
@@ -101,7 +103,62 @@ const SKIP_DIRS = new Set([
   'shaders',
   'materials',
   'animations',
+  'steam_settings',
+  'goldberg',
+  'gse',
+  '_commonredist',
+  'commonredist',
+  'redist',
+  'directx',
+  'logs',
+  'saved',
+  'crashreportclient',
+  'crashreports',
+  'linkneverdie',
+  'crack',
 ]);
+
+async function isDirectoryPath(targetPath: string): Promise<boolean> {
+  try {
+    return (await stat(targetPath)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Tìm thư mục gốc chứa dữ liệu engine: ưu tiên depth 0 (game bản quyền),
+ * chỉ quét sâu tối đa 2 cấp nếu gặp thư mục bọc launcher/crack bên ngoài.
+ */
+async function findNestedDirectories(
+  baseDir: string,
+  predicate: (dirName: string, fullPath: string) => Promise<boolean> | boolean,
+  maxDepth = 2,
+): Promise<string[]> {
+  const matched: string[] = [];
+  const walk = async (dir: string, depth: number) => {
+    if (depth > maxDepth) return;
+    let dirEntries;
+    try {
+      dirEntries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of dirEntries) {
+      if (!entry.isDirectory()) continue;
+      const lower = entry.name.toLowerCase();
+      if (SKIP_DIRS.has(lower)) continue;
+      const fullPath = join(dir, entry.name);
+      if (await predicate(entry.name, fullPath)) {
+        matched.push(fullPath);
+      } else if (depth < maxDepth) {
+        await walk(fullPath, depth + 1);
+      }
+    }
+  };
+  await walk(baseDir, 0);
+  return matched;
+}
 
 async function collectFiles(
   dir: string,
@@ -142,7 +199,16 @@ async function extractRenPy(
   scope: ExtractScopeInput,
   skipEmptyOrNumeric: boolean,
 ): Promise<ExtractGameTextResult> {
-  const gameDir = join(gamePath, 'game');
+  let gameDir = join(gamePath, 'game');
+  if (!(await isDirectoryPath(gameDir))) {
+    const nested = await findNestedDirectories(
+      gamePath,
+      async (dirName, fullPath) =>
+        dirName.toLowerCase() === 'game' && (await isDirectoryPath(join(fullPath, '..', 'renpy'))),
+      2,
+    );
+    if (nested[0]) gameDir = nested[0];
+  }
   const files = await collectFiles(gameDir, ['.rpy'], 8);
   const entries: ExtractedTextItem[] = [];
   const scannedFiles: string[] = [];
@@ -277,14 +343,31 @@ async function extractRpgMaker(
   const candidates = [join(gamePath, 'www', 'data'), join(gamePath, 'data')];
   let dataDir = '';
   for (const dir of candidates) {
-    try {
-      const info = await stat(dir);
-      if (info.isDirectory()) {
-        dataDir = dir;
-        break;
-      }
-    } catch {
-      continue;
+    if (await isDirectoryPath(dir)) {
+      dataDir = dir;
+      break;
+    }
+  }
+  if (!dataDir) {
+    const nested = await findNestedDirectories(
+      gamePath,
+      async (dirName, fullPath) => {
+        const lower = dirName.toLowerCase();
+        if (lower === 'www' && (await isDirectoryPath(join(fullPath, 'data')))) return true;
+        if (lower === 'data' && (await isDirectoryPath(fullPath))) {
+          try {
+            await stat(join(fullPath, 'System.json'));
+            return true;
+          } catch {
+            return false;
+          }
+        }
+        return false;
+      },
+      2,
+    );
+    if (nested[0]) {
+      dataDir = nested[0].toLowerCase().endsWith('www') ? join(nested[0], 'data') : nested[0];
     }
   }
 
@@ -724,6 +807,20 @@ function isExcludedTextFile(lowerRel: string, fileLower: string): boolean {
     EXCLUDED_JSON_FILENAMES.has(fileLower) ||
     inTechnicalMediaDir ||
     fileLower.startsWith('.hokavh') ||
+    /(?:^|[._-])lnd(?:[._-]|\.)/i.test(fileLower) ||
+    fileLower.includes('linkneverdie') ||
+    fileLower === 'settings_save.xml' ||
+    fileLower === 'notices.txt' ||
+    fileLower.startsWith('steam_appid') ||
+    fileLower === 'steam_emu.ini' ||
+    /^steam_api.*\.ini$/i.test(fileLower) ||
+    /^(?:codex|rune|flt|tenoke|onlinefix|smartsteamemu|ali213|3dmgame).*\.ini$/i.test(fileLower) ||
+    /^(?:gse|goldberg)[._\s-]/i.test(fileLower) ||
+    /^manifest_.*\.txt$/i.test(fileLower) ||
+    normalizedRel.includes('/steam_settings/') ||
+    normalizedRel.includes('/engine/config/') ||
+    normalizedRel.includes('/config/windowsnoeditor/') ||
+    normalizedRel.includes('/config/windows/') ||
     fileLower.endsWith('.deps.json') ||
     fileLower.endsWith('.runtimeconfig.json') ||
     fileLower.endsWith('-ofl.txt') ||
@@ -811,7 +908,7 @@ function isLocalizationCandidateFile(relPath: string): boolean {
   const isCsv = lower.endsWith('.csv');
   const isTsv = lower.endsWith('.tsv');
   const looksLikeLocalizationPath =
-    /locale|lang|localization|i18n|translation|dialogue|dialog|story|script|chapter|quest|item|skill|ui|menu|string|text|subtitle|en\.|english|streamingassets|data\//i.test(
+    /(?:^|[\\/._-])(locale|locales|lang|langs|language|languages|localization|l10n|i18n|translation|translations|dialogue|dialogues|dialog|dialogs|story|script|scripts|chapter|chapters|quest|quests|item|items|skill|skills|ui|menu|menus|string|strings|text|texts|subtitle|subtitles|caption|captions|en|english|en-us|en_us|streamingassets|data)(?:$|[\\/._-])/i.test(
       lower,
     );
 
@@ -953,13 +1050,9 @@ async function extractGenericTextFiles(
 
   // Quét thêm bên trong các gói nén ZIP phổ biến (package.nw của NW.js/Construct, *.love...)
   try {
-    const rootEntries = await readdir(gamePath, { withFileTypes: true });
-    for (const rootEntry of rootEntries) {
-      if (!rootEntry.isFile()) continue;
-      const lowerName = rootEntry.name.toLowerCase();
-      if (!lowerName.endsWith('.nw') && !lowerName.endsWith('.love')) continue;
-
-      const archivePath = join(gamePath, rootEntry.name);
+    const archivePaths = await collectFiles(gamePath, ['.nw', '.love'], 2);
+    for (const archivePath of archivePaths) {
+      const archiveRel = relative(gamePath, archivePath).replace(/\\/g, '/');
       const zipEntries = await readZipMatchedEntries(
         archivePath,
         (innerName) => {
@@ -999,7 +1092,7 @@ async function extractGenericTextFiles(
         if (innerName.toLowerCase() === 'data.json') continue;
         try {
           const content = buf.toString('utf8');
-          const label = `${rootEntry.name}::${innerName}`;
+          const label = `${archiveRel}::${innerName}`;
           if (
             extractEntriesFromTextContent(
               label,
@@ -1213,19 +1306,35 @@ async function extractUnityBinaryAssets(
   const scannedFiles: string[] = [];
   let hasUnityFsBundle = false;
 
-  // Tìm các tệp .assets và level* trong thư mục *_Data
-  let rootChildren;
+  // Tìm các tệp .assets và level* trong thư mục *_Data (hỗ trợ cả thư mục con 1-2 cấp của game crack)
+  let unityBasePath = gamePath;
+  const candidateDataDirs: string[] = [];
   try {
-    rootChildren = await readdir(gamePath, { withFileTypes: true });
+    const rootChildren = await readdir(gamePath, { withFileTypes: true });
+    for (const child of rootChildren) {
+      if (!child.isDirectory()) continue;
+      if (child.name.endsWith('_Data') || child.name.toLowerCase() === 'data') {
+        candidateDataDirs.push(join(gamePath, child.name));
+      }
+    }
   } catch {
     return { entries, scannedFiles, hasUnityFsBundle };
   }
 
+  if (candidateDataDirs.length === 0) {
+    const nestedDataDirs = await findNestedDirectories(
+      gamePath,
+      (dirName) => dirName.endsWith('_Data'),
+      2,
+    );
+    for (const dataDir of nestedDataDirs) {
+      candidateDataDirs.push(dataDir);
+      unityBasePath = join(dataDir, '..');
+    }
+  }
+
   const candidateAssetFiles: string[] = [];
-  for (const child of rootChildren) {
-    if (!child.isDirectory()) continue;
-    if (!child.name.endsWith('_Data') && child.name.toLowerCase() !== 'data') continue;
-    const dataDir = join(gamePath, child.name);
+  for (const dataDir of candidateDataDirs) {
     let dataEntries;
     try {
       dataEntries = await readdir(dataDir, { withFileTypes: true });
@@ -1397,7 +1506,7 @@ async function extractUnityBinaryAssets(
   }
 
   if (allowMonoFallback && entries.length === 0 && monoScanPaths.length > 0) {
-    const scriptNames = await loadUnityMonoScriptNames(gamePath);
+    const scriptNames = await loadUnityMonoScriptNames(unityBasePath);
     for (const item of monoScanPaths) {
       try {
         const buf = await readFile(item.assetFilePath);
@@ -1462,9 +1571,11 @@ async function extractUnrealEngineText(
     }
   }
 
-  // 2. Quét các tệp .pak của Unreal Engine để tìm .locres hoặc tệp văn bản (.json/.csv/.po/.ini)
-  const { pakFiles, hasIoStore } = await collectUnrealPakFiles(gamePath);
+  // 2. Quét các tệp .pak của Unreal Engine để tìm .locres, tệp văn bản (.json/.csv/.po) hoặc FText trong .uasset/.uexp
+  const { contentBaseDir, pakFiles, hasIoStore } = await collectUnrealPakFiles(gamePath);
   const pakSummaries: string[] = [];
+  const scannedPaks: Array<{ pakPath: string; scan: Awaited<ReturnType<typeof readUnrealPakIndex>> }> =
+    [];
 
   for (const pakPath of pakFiles) {
     const scan = await readUnrealPakIndex(pakPath);
@@ -1472,6 +1583,7 @@ async function extractUnrealEngineText(
       diagnostics.push(`${basename(pakPath)}: ${scan.error}`);
       continue;
     }
+    scannedPaks.push({ pakPath, scan });
 
     const locresEntries = scan.entries.filter((e) => e.path.toLowerCase().endsWith('.locres'));
     const uassetCount = scan.entries.filter((e) => /\.(uasset|uexp)$/i.test(e.path)).length;
@@ -1508,9 +1620,10 @@ async function extractUnrealEngineText(
       }
     }
 
-    // Nếu trong .pak có các file văn bản bản địa hóa (.json/.po/.csv/.ini)
+    // Nếu trong .pak có các file văn bản bản địa hóa (.json/.po/.csv/.ini) của game (bỏ qua Engine/)
     const textPakEntries = scan.entries.filter((e) => {
       const lower = e.path.toLowerCase();
+      if (lower.startsWith('engine/') || lower.includes('/engine/')) return false;
       if (!/\.(po|json|csv|tsv|ini|txt)$/i.test(lower)) return false;
       if (e.uncompressedSize <= 0 || e.uncompressedSize > MAX_SINGLE_FILE_BYTES) return false;
       return isLocalizationCandidateFile(e.path);
@@ -1530,16 +1643,113 @@ async function extractUnrealEngineText(
     }
   }
 
-  // 3. Quét thêm tệp văn bản mở bên ngoài .pak
+  // 2b. Nếu không có .locres (hoặc quá ít chuỗi < 10), quét FText bên trong .uexp / .uasset của game
+  if (entries.length < 10) {
+    const seenFTextKeys = new Set<string>();
+    const isTranslatableUassetPath = (assetPath: string): boolean => {
+      const lower = assetPath.toLowerCase();
+      if (!/\.(uexp|uasset)$/i.test(lower)) return false;
+      if (lower.startsWith('engine/') || lower.includes('/engine/')) return false;
+      return !/\/(?:shaders|materials|textures|audio|sound|music|animations|anims|meshes|vfx|particles|niagara|fonts)\//i.test(
+        `/${lower}`,
+      );
+    };
+
+    for (const { pakPath, scan } of scannedPaks) {
+      const assetEntries = scan.entries.filter(
+        (e) =>
+          !e.encrypted &&
+          e.uncompressedSize >= 48 &&
+          e.uncompressedSize <= MAX_SINGLE_FILE_BYTES &&
+          isTranslatableUassetPath(e.path) &&
+          (e.compressionMethod === 'None' ||
+            e.compressionMethod === 'Zlib' ||
+            e.compressionMethod === 'Gzip'),
+      );
+
+      for (const pakEntry of assetEntries) {
+        try {
+          const buf = await extractUnrealPakEntryData(pakPath, pakEntry);
+          const ftextItems = extractUnrealFTextEntries(buf);
+          if (ftextItems.length === 0) continue;
+
+          const fileLabel = getPakFileLabel(pakPath, pakEntry.path, gamePath);
+          let added = false;
+          for (const item of ftextItems) {
+            if (!shouldKeepText(item.text, skipEmptyOrNumeric)) continue;
+            const uniq = `${item.namespace}::${item.key}`;
+            if (seenFTextKeys.has(uniq)) continue;
+            seenFTextKeys.add(uniq);
+            entries.push({
+              id: randomUUID(),
+              file: fileLabel,
+              context: `UE FText [${item.namespace}::${item.key}]`,
+              source: item.text,
+            });
+            added = true;
+          }
+          if (added) scannedFiles.push(fileLabel);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!diagnostics.includes(msg)) diagnostics.push(msg);
+        }
+      }
+    }
+
+    if (entries.length < 10 && (await isDirectoryPath(join(contentBaseDir, 'Content')))) {
+      const looseAssets = await findLooseUnrealFilesByExt(
+        join(contentBaseDir, 'Content'),
+        ['.uexp', '.uasset'],
+        6,
+      );
+      for (const assetPath of looseAssets) {
+        const rel = relative(gamePath, assetPath).replace(/\\/g, '/');
+        if (!isTranslatableUassetPath(rel)) continue;
+        try {
+          const info = await stat(assetPath);
+          if (info.size < 48 || info.size > MAX_SINGLE_FILE_BYTES) continue;
+          const buf = await readFile(assetPath);
+          const ftextItems = extractUnrealFTextEntries(buf);
+          let added = false;
+          for (const item of ftextItems) {
+            if (!shouldKeepText(item.text, skipEmptyOrNumeric)) continue;
+            const uniq = `${item.namespace}::${item.key}`;
+            if (seenFTextKeys.has(uniq)) continue;
+            seenFTextKeys.add(uniq);
+            entries.push({
+              id: randomUUID(),
+              file: rel,
+              context: `UE FText [${item.namespace}::${item.key}]`,
+              source: item.text,
+            });
+            added = true;
+          }
+          if (added) scannedFiles.push(rel);
+        } catch {
+          continue;
+        }
+      }
+    }
+  }
+
+  // 3. Quét thêm tệp văn bản mở bên ngoài .pak (không để <= 5 dòng cấu hình rác che mất chẩn đoán .pak)
   const externalRes = await extractGenericTextFiles(gamePath, 'Unreal Engine', skipEmptyOrNumeric);
-  entries.push(...externalRes.entries);
-  const allFiles = Array.from(new Set([...scannedFiles, ...externalRes.scannedFiles]));
+  const acceptExternal =
+    entries.length > 0 ||
+    externalRes.entries.length > 5 ||
+    (pakFiles.length === 0 && !hasIoStore);
+
+  if (acceptExternal && externalRes.entries.length > 0) {
+    entries.push(...externalRes.entries);
+    scannedFiles.push(...externalRes.scannedFiles);
+  }
+  const allFiles = Array.from(new Set(scannedFiles));
 
   if (entries.length > 0) {
     return {
       entries,
       scannedFiles: allFiles,
-      note: `Đã trích xuất toàn bộ ${entries.length} chuỗi từ ${allFiles.length} nguồn dữ liệu Unreal Engine (.locres / .pak / tệp mở).`,
+      note: `Đã trích xuất toàn bộ ${entries.length} chuỗi từ ${allFiles.length} nguồn dữ liệu Unreal Engine (.locres / .uasset / .pak / tệp mở).`,
     };
   }
 

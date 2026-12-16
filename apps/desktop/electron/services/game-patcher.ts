@@ -8,6 +8,7 @@ import { parseCsvRows, parseDelimitedRows } from './game-extraction';
 import { parseUnityAssetsFile, patchUnityAssetsBuffer } from './unity-assets';
 import type { MonoFieldEdit } from './unity-assets';
 import {
+  buildLocresV2Buffer,
   buildUncompressedUnrealPakBuffer,
   extractUnrealPakEntryData,
   findUnrealContentBaseDir,
@@ -784,8 +785,25 @@ export async function buildLocalizationPackage(
     const unityAssetGroups = new Map<string, Map<string, PackEntryInput[]>>();
     const zipGroups = new Map<string, Map<string, PackEntryInput[]>>();
     const unrealPakGroups = new Map<string, Map<string, PackEntryInput[]>>();
+    const unrealFTextEntries: Array<{
+      namespace: string;
+      key: string;
+      source: string;
+      target: string;
+    }> = [];
 
     for (const entry of preparedEntries) {
+      const ftextMatch = entry.context.match(/^UE FText \[(.*?)::(.*?)\]$/);
+      if (ftextMatch) {
+        unrealFTextEntries.push({
+          namespace: ftextMatch[1] ?? '',
+          key: ftextMatch[2] ?? '',
+          source: entry.source,
+          target: entry.target,
+        });
+        continue;
+      }
+
       const sepIdx = entry.file.indexOf('::');
       if (sepIdx > 0) {
         const archiveOrAssetRel = entry.file.slice(0, sepIdx);
@@ -828,8 +846,10 @@ export async function buildLocalizationPackage(
       }
     }
 
-    if (unrealPakGroups.size > 0) {
+    if (unrealPakGroups.size > 0 || unrealFTextEntries.length > 0) {
       const patchedPakEntries: Array<{ relPath: string; data: Buffer }> = [];
+      const contentBaseDir = await findUnrealContentBaseDir(input.gamePath);
+      const relContentBase = relative(input.gamePath, contentBaseDir).replace(/\\/g, '/');
 
       for (const [pakRel, innerMap] of unrealPakGroups.entries()) {
         try {
@@ -918,9 +938,19 @@ export async function buildLocalizationPackage(
         }
       }
 
+      if (unrealFTextEntries.length > 0) {
+        const locresRel = relContentBase
+          ? `${relContentBase}/Content/Localization/Game/en/Game.locres`
+          : 'Content/Localization/Game/en/Game.locres';
+        if (!patchedPakEntries.some((p) => p.relPath.toLowerCase() === locresRel.toLowerCase())) {
+          patchedPakEntries.push({
+            relPath: locresRel,
+            data: buildLocresV2Buffer(unrealFTextEntries),
+          });
+        }
+      }
+
       if (patchedPakEntries.length > 0) {
-        const contentBaseDir = await findUnrealContentBaseDir(input.gamePath);
-        const relContentBase = relative(input.gamePath, contentBaseDir).replace(/\\/g, '/');
         const modPakRel = relContentBase
           ? `${relContentBase}/Content/Paks/~mods/HOKAVH_Vi_P.pak`
           : 'Content/Paks/~mods/HOKAVH_Vi_P.pak';
