@@ -6,6 +6,16 @@ import {
   parseUnityAssetsFile,
   scanUnityMonoBehaviourStrings,
 } from './unity-assets';
+import {
+  collectUnrealPakFiles,
+  extractUnrealPakEntryData,
+  findLooseLocresFiles,
+  getPakFileLabel,
+  isPreferredEnglishLocresPath,
+  parseLocresBuffer,
+  readLooseFileBuffer,
+  readUnrealPakIndex,
+} from './unreal-assets';
 import { readZipMatchedEntries } from './zip-archive';
 
 export type ExtractScopeInput = {
@@ -1415,6 +1425,134 @@ async function extractUnityBinaryAssets(
   return { entries, scannedFiles, hasUnityFsBundle };
 }
 
+async function extractUnrealEngineText(
+  gamePath: string,
+  skipEmptyOrNumeric: boolean,
+): Promise<ExtractGameTextResult> {
+  const entries: ExtractedTextItem[] = [];
+  const scannedFiles: string[] = [];
+  const diagnostics: string[] = [];
+
+  // 1. Quét file .locres rời trên ổ đĩa (nếu game không nén hoặc đã giải nén)
+  const looseLocres = await findLooseLocresFiles(gamePath);
+  const preferredLoose = looseLocres.filter((p) => isPreferredEnglishLocresPath(p));
+  const selectedLoose = preferredLoose.length > 0 ? preferredLoose : looseLocres;
+
+  for (const locPath of selectedLoose) {
+    try {
+      const buf = await readLooseFileBuffer(locPath);
+      const parsed = parseLocresBuffer(buf);
+      if (!parsed || parsed.entries.length === 0) continue;
+
+      const rel = relative(gamePath, locPath).replace(/\\/g, '/');
+      let added = false;
+      for (const item of parsed.entries) {
+        if (!shouldKeepText(item.text, skipEmptyOrNumeric)) continue;
+        entries.push({
+          id: randomUUID(),
+          file: rel,
+          context: `UE LocRes [${item.namespace}::${item.key}]`,
+          source: item.text,
+        });
+        added = true;
+      }
+      if (added) scannedFiles.push(rel);
+    } catch {
+      continue;
+    }
+  }
+
+  // 2. Quét các tệp .pak của Unreal Engine để tìm .locres hoặc tệp văn bản (.json/.csv/.po/.ini)
+  const { pakFiles, hasIoStore } = await collectUnrealPakFiles(gamePath);
+  for (const pakPath of pakFiles) {
+    const scan = await readUnrealPakIndex(pakPath);
+    if (scan.error) {
+      diagnostics.push(`${basename(pakPath)}: ${scan.error}`);
+      continue;
+    }
+
+    const locresEntries = scan.entries.filter((e) => e.path.toLowerCase().endsWith('.locres'));
+    const preferredPakLocres = locresEntries.filter((e) => isPreferredEnglishLocresPath(e.path));
+    const chosenLocres = preferredPakLocres.length > 0 ? preferredPakLocres : locresEntries;
+
+    for (const pakEntry of chosenLocres) {
+      try {
+        const buf = await extractUnrealPakEntryData(pakPath, pakEntry);
+        const parsed = parseLocresBuffer(buf);
+        if (!parsed || parsed.entries.length === 0) continue;
+
+        const fileLabel = getPakFileLabel(pakPath, pakEntry.path, gamePath);
+        let added = false;
+        for (const item of parsed.entries) {
+          if (!shouldKeepText(item.text, skipEmptyOrNumeric)) continue;
+          entries.push({
+            id: randomUUID(),
+            file: fileLabel,
+            context: `UE LocRes [${item.namespace}::${item.key}]`,
+            source: item.text,
+          });
+          added = true;
+        }
+        if (added) scannedFiles.push(fileLabel);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        diagnostics.push(`${basename(pakPath)} (${basename(pakEntry.path)}): ${msg}`);
+      }
+    }
+
+    // Nếu trong .pak có các file văn bản bản địa hóa (.json/.po/.csv/.ini)
+    const textPakEntries = scan.entries.filter((e) => {
+      const lower = e.path.toLowerCase();
+      if (!/\.(po|json|csv|tsv|ini|txt)$/i.test(lower)) return false;
+      if (e.uncompressedSize <= 0 || e.uncompressedSize > MAX_SINGLE_FILE_BYTES) return false;
+      return isLocalizationCandidateFile(e.path);
+    });
+
+    for (const pakEntry of textPakEntries) {
+      try {
+        const buf = await extractUnrealPakEntryData(pakPath, pakEntry);
+        const content = buf.toString('utf8');
+        const fileLabel = getPakFileLabel(pakPath, pakEntry.path, gamePath);
+        if (extractEntriesFromTextContent(fileLabel, content, skipEmptyOrNumeric, entries)) {
+          scannedFiles.push(fileLabel);
+        }
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  // 3. Quét thêm tệp văn bản mở bên ngoài .pak
+  const externalRes = await extractGenericTextFiles(gamePath, 'Unreal Engine', skipEmptyOrNumeric);
+  entries.push(...externalRes.entries);
+  const allFiles = Array.from(new Set([...scannedFiles, ...externalRes.scannedFiles]));
+
+  if (entries.length > 0) {
+    return {
+      entries,
+      scannedFiles: allFiles,
+      note: `Đã trích xuất toàn bộ ${entries.length} chuỗi từ ${allFiles.length} nguồn dữ liệu Unreal Engine (.locres / .pak / tệp mở).`,
+    };
+  }
+
+  const reasons: string[] = [];
+  if (diagnostics.length > 0) {
+    reasons.push(diagnostics.slice(0, 2).join(' · '));
+  }
+  if (hasIoStore) {
+    reasons.push('Game dùng gói UE5 IoStore (.utoc/.ucas)');
+  }
+
+  return {
+    entries: [],
+    scannedFiles: allFiles,
+    note:
+      reasons.length > 0
+        ? `Không giải mã được dữ liệu hội thoại trong Unreal Engine (${reasons.join(' | ')}). Bạn vẫn có thể nạp dữ liệu mẫu trong Trình biên tập để kiểm tra quy trình dịch AI.`
+        : 'Không tìm thấy tệp .locres hay tệp ngôn ngữ mở trong .pak / thư mục game Unreal Engine này (game có thể đặt thoại bên trong .uasset hoặc dùng nén Oodle/mã hóa AES). Bạn vẫn có thể nạp dữ liệu mẫu trong Trình biên tập.',
+  };
+}
+
 export async function extractGameText(params: {
   gamePath: string;
   engine: string;
@@ -1426,6 +1564,9 @@ export async function extractGameText(params: {
   }
   if (params.engine === 'RPG Maker') {
     return extractRpgMaker(params.gamePath, params.scope, params.skipEmptyOrNumeric);
+  }
+  if (params.engine === 'Unreal Engine') {
+    return extractUnrealEngineText(params.gamePath, params.skipEmptyOrNumeric);
   }
   if (params.engine === 'Unity') {
     const [externalRes, unityRes] = await Promise.all([

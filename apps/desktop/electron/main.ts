@@ -51,6 +51,7 @@ function createWindow(): void {
 
   mainWindow.once('ready-to-show', () => {
     mainWindow?.show();
+    mainWindow?.focus();
   });
 
   if (process.env.ELECTRON_RENDERER_URL) {

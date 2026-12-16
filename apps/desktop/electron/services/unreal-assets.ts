@@ -1,0 +1,901 @@
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { open, readdir, readFile, stat } from 'node:fs/promises';
+import { basename, join } from 'node:path';
+import { gunzipSync, inflateSync } from 'node:zlib';
+
+const LOCRES_MAGIC = Buffer.from([
+  0x0e, 0x14, 0x74, 0x75, 0x67, 0x4a, 0x03, 0xfc, 0x4a, 0x15, 0x90, 0x9d, 0xc3, 0x37, 0x7f, 0x1b,
+]);
+
+const PAK_MAGIC = 0x5a6f12e1;
+
+export type LocresEntry = {
+  namespace: string;
+  key: string;
+  sourceHash: number;
+  text: string;
+};
+
+export type ParsedLocres = {
+  version: number;
+  entries: LocresEntry[];
+};
+
+export type PakArchiveEntry = {
+  path: string;
+  offset: number;
+  size: number;
+  uncompressedSize: number;
+  compressionMethod: string;
+  encrypted: boolean;
+  compressionBlockSize: number;
+  blocks: Array<{ start: number; end: number }>;
+  inlineHeaderSize: number;
+  blocksAreRelative: boolean;
+};
+
+export type PakScanResult = {
+  pakPath: string;
+  version: number;
+  mountPoint: string;
+  encryptedIndex: boolean;
+  compressionMethods: string[];
+  entries: PakArchiveEntry[];
+  error?: string;
+};
+
+class BufReader {
+  offset = 0;
+  constructor(public readonly buf: Buffer) {}
+
+  remaining(): number {
+    return this.buf.length - this.offset;
+  }
+
+  readU8(): number {
+    const v = this.buf.readUInt8(this.offset);
+    this.offset += 1;
+    return v;
+  }
+
+  readI32(): number {
+    const v = this.buf.readInt32LE(this.offset);
+    this.offset += 4;
+    return v;
+  }
+
+  readU32(): number {
+    const v = this.buf.readUInt32LE(this.offset);
+    this.offset += 4;
+    return v;
+  }
+
+  readI64(): number {
+    const v = Number(this.buf.readBigInt64LE(this.offset));
+    this.offset += 8;
+    return v;
+  }
+
+  readU64(): number {
+    const v = Number(this.buf.readBigUInt64LE(this.offset));
+    this.offset += 8;
+    return v;
+  }
+
+  readBytes(len: number): Buffer {
+    const slice = this.buf.subarray(this.offset, this.offset + len);
+    this.offset += len;
+    return slice;
+  }
+
+  readFString(): string {
+    if (this.remaining() < 4) return '';
+    const len = this.readI32();
+    if (len === 0) return '';
+    if (len > 0) {
+      if (len > this.remaining() || len > 16 * 1024 * 1024) {
+        throw new Error('FString length out of bounds');
+      }
+      const raw = this.readBytes(len);
+      const end = raw[len - 1] === 0 ? len - 1 : len;
+      return raw.subarray(0, end).toString('utf8');
+    }
+    const charCount = -len;
+    const byteCount = charCount * 2;
+    if (byteCount > this.remaining() || byteCount > 16 * 1024 * 1024) {
+      throw new Error('UTF-16 FString length out of bounds');
+    }
+    const raw = this.readBytes(byteCount);
+    const end =
+      byteCount >= 2 && raw[byteCount - 2] === 0 && raw[byteCount - 1] === 0
+        ? byteCount - 2
+        : byteCount;
+    return raw.subarray(0, end).toString('utf16le');
+  }
+}
+
+function writeFString(text: string): Buffer {
+  if (!text) {
+    const b = Buffer.alloc(4);
+    b.writeInt32LE(0, 0);
+    return b;
+  }
+  const isAscii = /^[\x20-\x7e\r\n\t]*$/.test(text);
+  if (isAscii) {
+    const strBuf = Buffer.from(`${text}\0`, 'utf8');
+    const out = Buffer.alloc(4 + strBuf.length);
+    out.writeInt32LE(strBuf.length, 0);
+    strBuf.copy(out, 4);
+    return out;
+  }
+  const strBuf = Buffer.from(`${text}\0`, 'utf16le');
+  const charCount = strBuf.length / 2;
+  const out = Buffer.alloc(4 + strBuf.length);
+  out.writeInt32LE(-charCount, 0);
+  strBuf.copy(out, 4);
+  return out;
+}
+
+function writeUtf8FString(text: string): Buffer {
+  if (!text) {
+    const b = Buffer.alloc(4);
+    b.writeInt32LE(0, 0);
+    return b;
+  }
+  const strBuf = Buffer.from(`${text}\0`, 'utf8');
+  const out = Buffer.alloc(4 + strBuf.length);
+  out.writeInt32LE(strBuf.length, 0);
+  strBuf.copy(out, 4);
+  return out;
+}
+
+export function parseLocresBuffer(buf: Buffer): ParsedLocres | null {
+  if (buf.length < 4) return null;
+
+  try {
+    const hasMagic = buf.length >= 17 && buf.subarray(0, 16).equals(LOCRES_MAGIC);
+    if (!hasMagic) {
+      // Legacy v0
+      const reader = new BufReader(buf);
+      const nsCount = reader.readU32();
+      if (nsCount > 500_000) return null;
+      const entries: LocresEntry[] = [];
+      for (let i = 0; i < nsCount; i += 1) {
+        const namespace = reader.readFString();
+        const keyCount = reader.readU32();
+        if (keyCount > 500_000) return null;
+        for (let k = 0; k < keyCount; k += 1) {
+          const key = reader.readFString();
+          const sourceHash = reader.readU32();
+          const text = reader.readFString();
+          entries.push({ namespace, key, sourceHash, text });
+        }
+      }
+      return { version: 0, entries };
+    }
+
+    const reader = new BufReader(buf);
+    reader.offset = 16;
+    const version = reader.readU8();
+    if (version > 5) return null;
+
+    const localizedStringArrayOffset = reader.readI64();
+    if (localizedStringArrayOffset < 25 || localizedStringArrayOffset > buf.length) {
+      return null;
+    }
+
+    // Đọc bảng LocalizedStringArray
+    const strReader = new BufReader(buf);
+    strReader.offset = localizedStringArrayOffset;
+    const stringCount = strReader.readU32();
+    if (stringCount > 2_000_000) return null;
+
+    const localizedStrings: string[] = [];
+    for (let i = 0; i < stringCount; i += 1) {
+      const s = strReader.readFString();
+      if (version >= 2) {
+        strReader.readI32(); // RefCount
+      }
+      localizedStrings.push(s);
+    }
+
+    if (version >= 2) {
+      reader.readU32(); // EntriesCount
+    }
+
+    const nsCount = reader.readU32();
+    if (nsCount > 500_000) return null;
+
+    const entries: LocresEntry[] = [];
+    for (let i = 0; i < nsCount; i += 1) {
+      if (version >= 2) reader.readU32(); // Namespace hash
+      const namespace = reader.readFString();
+      const keyCount = reader.readU32();
+      if (keyCount > 500_000) return null;
+
+      for (let k = 0; k < keyCount; k += 1) {
+        if (version >= 2) reader.readU32(); // Key hash
+        const key = reader.readFString();
+        const sourceHash = reader.readU32();
+        const strIndex = reader.readI32();
+        const text =
+          strIndex >= 0 && strIndex < localizedStrings.length ? localizedStrings[strIndex]! : '';
+        entries.push({ namespace, key, sourceHash, text });
+      }
+    }
+
+    return { version, entries };
+  } catch {
+    return null;
+  }
+}
+
+export function patchLocresBuffer(
+  sourceBuf: Buffer,
+  translationsByNsKey: Map<string, string>,
+): { buffer: Buffer; patchedCount: number } {
+  if (sourceBuf.length < 4 || translationsByNsKey.size === 0) {
+    return { buffer: sourceBuf, patchedCount: 0 };
+  }
+
+  const hasMagic = sourceBuf.length >= 17 && sourceBuf.subarray(0, 16).equals(LOCRES_MAGIC);
+  if (!hasMagic) {
+    // Legacy v0 rebuild
+    const parsed = parseLocresBuffer(sourceBuf);
+    if (!parsed) return { buffer: sourceBuf, patchedCount: 0 };
+
+    const nsMap = new Map<string, LocresEntry[]>();
+    let patchedCount = 0;
+    for (const entry of parsed.entries) {
+      const lookupKey = `${entry.namespace}::${entry.key}`;
+      const nextText = translationsByNsKey.get(lookupKey);
+      const updated = nextText !== undefined ? { ...entry, text: nextText } : entry;
+      if (nextText !== undefined && nextText !== entry.text) patchedCount += 1;
+      const list = nsMap.get(entry.namespace) ?? [];
+      list.push(updated);
+      nsMap.set(entry.namespace, list);
+    }
+    if (patchedCount === 0) return { buffer: sourceBuf, patchedCount: 0 };
+
+    const parts: Buffer[] = [];
+    const nsCountBuf = Buffer.alloc(4);
+    nsCountBuf.writeUInt32LE(nsMap.size, 0);
+    parts.push(nsCountBuf);
+
+    for (const [ns, list] of nsMap.entries()) {
+      parts.push(writeFString(ns));
+      const keyCountBuf = Buffer.alloc(4);
+      keyCountBuf.writeUInt32LE(list.length, 0);
+      parts.push(keyCountBuf);
+      for (const item of list) {
+        parts.push(writeFString(item.key));
+        const hashBuf = Buffer.alloc(4);
+        hashBuf.writeUInt32LE(item.sourceHash >>> 0, 0);
+        parts.push(hashBuf);
+        parts.push(writeFString(item.text));
+      }
+    }
+
+    return { buffer: Buffer.concat(parts), patchedCount };
+  }
+
+  // v1 / v2 / v3: giữ nguyên toàn bộ bảng hash Namespace/Key/SourceHash gốc, chỉ cập nhật StringIndex + LocalizedStringArray
+  const reader = new BufReader(sourceBuf);
+  reader.offset = 16;
+  const version = reader.readU8();
+  const localizedStringArrayOffset = reader.readI64();
+  if (localizedStringArrayOffset < 25 || localizedStringArrayOffset > sourceBuf.length) {
+    return { buffer: sourceBuf, patchedCount: 0 };
+  }
+
+  const strReader = new BufReader(sourceBuf);
+  strReader.offset = localizedStringArrayOffset;
+  const stringCount = strReader.readU32();
+  const oldStrings: string[] = [];
+  for (let i = 0; i < stringCount; i += 1) {
+    oldStrings.push(strReader.readFString());
+    if (version >= 2) strReader.readI32();
+  }
+
+  const keyIndexBlock = Buffer.from(sourceBuf.subarray(25, localizedStringArrayOffset));
+  const blockReader = new BufReader(keyIndexBlock);
+  if (version >= 2) {
+    blockReader.readU32(); // EntriesCount
+  }
+  const nsCount = blockReader.readU32();
+
+  const newStrings: string[] = [];
+  const newRefCounts: number[] = [];
+  const stringToIdx = new Map<string, number>();
+  let patchedCount = 0;
+
+  const internString = (text: string): number => {
+    const existing = stringToIdx.get(text);
+    if (existing !== undefined) {
+      newRefCounts[existing] = (newRefCounts[existing] ?? 0) + 1;
+      return existing;
+    }
+    const idx = newStrings.length;
+    newStrings.push(text);
+    newRefCounts.push(1);
+    stringToIdx.set(text, idx);
+    return idx;
+  };
+
+  for (let i = 0; i < nsCount; i += 1) {
+    if (version >= 2) blockReader.readU32();
+    const namespace = blockReader.readFString();
+    const keyCount = blockReader.readU32();
+
+    for (let k = 0; k < keyCount; k += 1) {
+      if (version >= 2) blockReader.readU32();
+      const key = blockReader.readFString();
+      blockReader.readU32(); // sourceHash
+      const strIndexOffset = blockReader.offset;
+      const oldStrIndex = blockReader.readI32();
+      const oldText =
+        oldStrIndex >= 0 && oldStrIndex < oldStrings.length ? oldStrings[oldStrIndex]! : '';
+      const candidate = translationsByNsKey.get(`${namespace}::${key}`);
+      const finalText = candidate !== undefined ? candidate : oldText;
+      if (candidate !== undefined && candidate !== oldText) {
+        patchedCount += 1;
+      }
+      const nextIndex = internString(finalText);
+      keyIndexBlock.writeInt32LE(nextIndex, strIndexOffset);
+    }
+  }
+
+  if (patchedCount === 0) {
+    return { buffer: sourceBuf, patchedCount: 0 };
+  }
+
+  const strArrayParts: Buffer[] = [];
+  const countBuf = Buffer.alloc(4);
+  countBuf.writeUInt32LE(newStrings.length, 0);
+  strArrayParts.push(countBuf);
+
+  for (let i = 0; i < newStrings.length; i += 1) {
+    strArrayParts.push(writeFString(newStrings[i]!));
+    if (version >= 2) {
+      const refBuf = Buffer.alloc(4);
+      refBuf.writeInt32LE(newRefCounts[i] ?? 1, 0);
+      strArrayParts.push(refBuf);
+    }
+  }
+
+  const headerBuf = Buffer.from(sourceBuf.subarray(0, 25));
+  const newStrArrayOffset = 25 + keyIndexBlock.length;
+  headerBuf.writeBigInt64LE(BigInt(newStrArrayOffset), 17);
+
+  return {
+    buffer: Buffer.concat([headerBuf, keyIndexBlock, ...strArrayParts]),
+    patchedCount,
+  };
+}
+
+function readLegacyPakEntry(
+  reader: BufReader,
+  version: number,
+  compressionMethods: string[],
+): {
+  offset: number;
+  size: number;
+  uncompressedSize: number;
+  compressionMethod: string;
+  encrypted: boolean;
+  compressionBlockSize: number;
+  blocks: Array<{ start: number; end: number }>;
+  inlineHeaderSize: number;
+} {
+  const startOff = reader.offset;
+  const offset = reader.readI64();
+  const size = reader.readI64();
+  const uncompressedSize = reader.readI64();
+  const compIdx = reader.readU32();
+  reader.readBytes(20); // SHA1
+
+  const compressionMethod =
+    version >= 8
+      ? (compressionMethods[compIdx] ?? (compIdx === 0 ? 'None' : `Unknown(${compIdx})`))
+      : compIdx === 0
+        ? 'None'
+        : compIdx === 1
+          ? 'Zlib'
+          : compIdx === 2
+            ? 'Gzip'
+            : `Legacy(${compIdx})`;
+
+  const blocks: Array<{ start: number; end: number }> = [];
+  if (version >= 3 && compIdx !== 0) {
+    const blockCount = reader.readU32();
+    for (let b = 0; b < blockCount; b += 1) {
+      blocks.push({ start: reader.readI64(), end: reader.readI64() });
+    }
+  }
+
+  let encrypted = false;
+  let compressionBlockSize = 0;
+  if (version >= 3) {
+    const flags = reader.readU8();
+    encrypted = (flags & 1) !== 0;
+    compressionBlockSize = reader.readU32();
+  }
+
+  const inlineHeaderSize = reader.offset - startOff;
+  return {
+    offset,
+    size,
+    uncompressedSize,
+    compressionMethod,
+    encrypted,
+    compressionBlockSize,
+    blocks,
+    inlineHeaderSize,
+  };
+}
+
+function decodeEncodedPakEntry(
+  encodedBuf: Buffer,
+  entryOffsetInBlob: number,
+  compressionMethods: string[],
+  version: number,
+): PakArchiveEntry {
+  const r = new BufReader(encodedBuf);
+  r.offset = entryOffsetInBlob;
+  const bitfield = r.readU32();
+
+  const blockSizeFactor = bitfield & 0x3f;
+  const compressionBlockSize = blockSizeFactor === 0x3f ? r.readU32() : blockSizeFactor << 11;
+  const blocksCount = (bitfield >> 6) & 0xffff;
+  const encrypted = (bitfield & (1 << 22)) !== 0;
+  const compIdx = (bitfield >> 23) & 0x3f;
+  const isOffset32 = (bitfield & (1 << 31)) !== 0;
+  const isUncomp32 = (bitfield & (1 << 30)) !== 0;
+  const isSize32 = (bitfield & (1 << 29)) !== 0;
+
+  const offset = isOffset32 ? r.readU32() : r.readI64();
+  const uncompressedSize = isUncomp32 ? r.readU32() : r.readI64();
+  const size = compIdx !== 0 ? (isSize32 ? r.readU32() : r.readI64()) : uncompressedSize;
+
+  const compressionMethod =
+    compIdx === 0 ? 'None' : (compressionMethods[compIdx] ?? `Unknown(${compIdx})`);
+
+  // Kích thước header nội tuyến nằm ngay trước payload tại offset
+  const baseHeaderSize = 8 + 8 + 8 + 4 + 20 + 1 + 4; // 53 bytes trong v8+
+  const inlineHeaderSize =
+    compIdx !== 0 ? baseHeaderSize + 4 + blocksCount * 16 : baseHeaderSize;
+
+  const blocks: Array<{ start: number; end: number }> = [];
+  if (compIdx !== 0) {
+    if (blocksCount === 1 && !encrypted) {
+      const payloadRelStart = version >= 8 ? inlineHeaderSize : 0;
+      blocks.push({ start: payloadRelStart, end: payloadRelStart + size });
+    } else if (blocksCount > 0) {
+      let cur = version >= 8 ? inlineHeaderSize : 0;
+      for (let b = 0; b < blocksCount; b += 1) {
+        const blockSize = r.readU32();
+        blocks.push({ start: cur, end: cur + blockSize });
+        cur += blockSize;
+      }
+    }
+  }
+
+  return {
+    path: '',
+    offset,
+    size,
+    uncompressedSize,
+    compressionMethod,
+    encrypted,
+    compressionBlockSize,
+    blocks,
+    inlineHeaderSize,
+    blocksAreRelative: version >= 8,
+  };
+}
+
+export async function readUnrealPakIndex(pakPath: string): Promise<PakScanResult> {
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    const fileStat = await stat(pakPath);
+    if (!fileStat.isFile() || fileStat.size < 64) {
+      return {
+        pakPath,
+        version: 0,
+        mountPoint: '',
+        encryptedIndex: false,
+        compressionMethods: [],
+        entries: [],
+        error: 'Tệp .pak không hợp lệ hoặc quá nhỏ.',
+      };
+    }
+
+    handle = await open(pakPath, 'r');
+    const tailLen = Math.min(512, fileStat.size);
+    const tailOffset = fileStat.size - tailLen;
+    const tailBuf = Buffer.alloc(tailLen);
+    await handle.read(tailBuf, 0, tailLen, tailOffset);
+
+    let magicLocalPos = -1;
+    for (let i = tailLen - 44; i >= 0; i -= 1) {
+      if (tailBuf.readUInt32LE(i) === PAK_MAGIC) {
+        magicLocalPos = i;
+        break;
+      }
+    }
+
+    if (magicLocalPos === -1) {
+      return {
+        pakPath,
+        version: 0,
+        mountPoint: '',
+        encryptedIndex: false,
+        compressionMethods: [],
+        entries: [],
+        error: 'Không tìm thấy chữ ký FPakInfo trong .pak.',
+      };
+    }
+
+    const version = tailBuf.readInt32LE(magicLocalPos + 4);
+    const indexOffset = Number(tailBuf.readBigInt64LE(magicLocalPos + 8));
+    const indexSize = Number(tailBuf.readBigInt64LE(magicLocalPos + 16));
+    const encryptedIndex = version >= 4 && magicLocalPos >= 1 && tailBuf.readUInt8(magicLocalPos - 1) !== 0;
+
+    const compressionMethods: string[] = ['None'];
+    if (version >= 8) {
+      const afterHashPos = magicLocalPos + 44;
+      const tailRemaining = tailLen - afterHashPos;
+      // v8A có thêm 1 byte bFrozen trước mảng compression slots (4*32=128 hoặc 5*32=160)
+      const slotsStart = tailRemaining % 32 === 1 ? afterHashPos + 1 : afterHashPos;
+      for (let pos = slotsStart; pos + 32 <= tailLen; pos += 32) {
+        const rawSlot = tailBuf.subarray(pos, pos + 32);
+        const zeroIdx = rawSlot.indexOf(0);
+        const name = rawSlot
+          .subarray(0, zeroIdx >= 0 ? zeroIdx : 32)
+          .toString('ascii')
+          .trim();
+        if (name) {
+          compressionMethods.push(name);
+        }
+      }
+    }
+
+    if (encryptedIndex) {
+      return {
+        pakPath,
+        version,
+        mountPoint: '',
+        encryptedIndex: true,
+        compressionMethods,
+        entries: [],
+        error: 'Tệp .pak đang bật mã hóa chỉ mục AES (Encrypted Index).',
+      };
+    }
+
+    if (indexOffset <= 0 || indexSize <= 0 || indexOffset + indexSize > fileStat.size || indexSize > 256 * 1024 * 1024) {
+      return {
+        pakPath,
+        version,
+        mountPoint: '',
+        encryptedIndex: false,
+        compressionMethods,
+        entries: [],
+        error: 'Chỉ mục tệp .pak nằm ngoài phạm vi hợp lệ.',
+      };
+    }
+
+    const indexBuf = Buffer.alloc(indexSize);
+    await handle.read(indexBuf, 0, indexSize, indexOffset);
+    const r = new BufReader(indexBuf);
+
+    const mountPoint = r.readFString();
+    const numEntries = r.readI32();
+    if (numEntries < 0 || numEntries > 2_000_000) {
+      return {
+        pakPath,
+        version,
+        mountPoint,
+        encryptedIndex: false,
+        compressionMethods,
+        entries: [],
+      };
+    }
+
+    const entries: PakArchiveEntry[] = [];
+
+    if (version >= 10) {
+      r.readU64(); // PathHashSeed
+      const hasPathHashIndex = r.readI32();
+      if (hasPathHashIndex !== 0) {
+        r.readI64(); // offset
+        r.readI64(); // size
+        r.readBytes(20); // hash
+      }
+
+      const hasFullDirIndex = r.readI32();
+      let fullDirOffset = 0;
+      let fullDirSize = 0;
+      if (hasFullDirIndex !== 0) {
+        fullDirOffset = r.readI64();
+        fullDirSize = r.readI64();
+        r.readBytes(20);
+      }
+
+      const encodedSize = r.readI32();
+      const encodedBuf = encodedSize > 0 && encodedSize <= r.remaining() ? r.readBytes(encodedSize) : Buffer.alloc(0);
+
+      if (hasFullDirIndex !== 0 && fullDirOffset > 0 && fullDirSize > 0 && fullDirOffset + fullDirSize <= fileStat.size) {
+        const dirBuf = Buffer.alloc(fullDirSize);
+        await handle.read(dirBuf, 0, fullDirSize, fullDirOffset);
+        const dr = new BufReader(dirBuf);
+        const dirCount = dr.readI32();
+
+        for (let d = 0; d < dirCount; d += 1) {
+          const dirName = dr.readFString();
+          const fileCount = dr.readI32();
+          for (let f = 0; f < fileCount; f += 1) {
+            const fileName = dr.readFString();
+            const encodedOffset = dr.readI32();
+            const joinedPath = `${mountPoint}${dirName}${fileName}`
+              .replace(/^(?:\.\.\/)+/, '')
+              .replace(/\/+/g, '/');
+
+            if (encodedOffset >= 0 && encodedOffset < encodedBuf.length) {
+              const decoded = decodeEncodedPakEntry(encodedBuf, encodedOffset, compressionMethods, version);
+              decoded.path = joinedPath;
+              entries.push(decoded);
+            }
+          }
+        }
+      }
+    } else {
+      for (let i = 0; i < numEntries && r.remaining() > 0; i += 1) {
+        const relName = r.readFString();
+        const meta = readLegacyPakEntry(r, version, compressionMethods);
+        const joinedPath = `${mountPoint}${relName}`
+          .replace(/^(?:\.\.\/)+/, '')
+          .replace(/\/+/g, '/');
+        entries.push({
+          path: joinedPath,
+          ...meta,
+          blocksAreRelative: version >= 8,
+        });
+      }
+    }
+
+    return {
+      pakPath,
+      version,
+      mountPoint,
+      encryptedIndex: false,
+      compressionMethods,
+      entries,
+    };
+  } catch (err) {
+    return {
+      pakPath,
+      version: 0,
+      mountPoint: '',
+      encryptedIndex: false,
+      compressionMethods: [],
+      entries: [],
+      error: err instanceof Error ? err.message : 'Không đọc được tệp .pak.',
+    };
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+export async function extractUnrealPakEntryData(
+  pakPath: string,
+  entry: PakArchiveEntry,
+): Promise<Buffer> {
+  if (entry.encrypted) {
+    throw new Error('Mục dữ liệu trong .pak được mã hóa AES.');
+  }
+
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    handle = await open(pakPath, 'r');
+
+    if (entry.compressionMethod === 'None') {
+      const out = Buffer.alloc(entry.uncompressedSize);
+      await handle.read(out, 0, entry.uncompressedSize, entry.offset + entry.inlineHeaderSize);
+      return out;
+    }
+
+    if (entry.compressionMethod !== 'Zlib' && entry.compressionMethod !== 'Gzip') {
+      throw new Error(`Thuật toán nén "${entry.compressionMethod}" chưa được hỗ trợ trực tiếp.`);
+    }
+
+    const decompressedChunks: Buffer[] = [];
+    const blocksToRead =
+      entry.blocks.length > 0
+        ? entry.blocks
+        : [{ start: entry.inlineHeaderSize, end: entry.inlineHeaderSize + entry.size }];
+
+    for (const block of blocksToRead) {
+      const compLen = block.end - block.start;
+      if (compLen <= 0) continue;
+      const compBuf = Buffer.alloc(compLen);
+      const absBlockStart = entry.blocksAreRelative ? entry.offset + block.start : block.start;
+      await handle.read(compBuf, 0, compLen, absBlockStart);
+      const plain =
+        entry.compressionMethod === 'Gzip' ? gunzipSync(compBuf) : inflateSync(compBuf);
+      decompressedChunks.push(plain);
+    }
+
+    const joined = Buffer.concat(decompressedChunks);
+    return joined.length > entry.uncompressedSize
+      ? joined.subarray(0, entry.uncompressedSize)
+      : joined;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+function buildUncompressedPakEntryHeader(
+  offset: number,
+  size: number,
+  sha1Hash: Buffer,
+): Buffer {
+  // FPakEntry v8 uncompressed: Offset(8) + Size(8) + UncompressedSize(8) + CompIdx(4) + Hash(20) + Flags(1) + BlockSize(4) = 53 bytes
+  const buf = Buffer.alloc(53, 0);
+  buf.writeBigInt64LE(BigInt(offset), 0);
+  buf.writeBigInt64LE(BigInt(size), 8);
+  buf.writeBigInt64LE(BigInt(size), 16);
+  buf.writeUInt32LE(0, 24);
+  sha1Hash.copy(buf, 28, 0, 20);
+  buf.writeUInt8(0, 48);
+  buf.writeUInt32LE(0, 49);
+  return buf;
+}
+
+export function buildUncompressedUnrealPakBuffer(
+  files: Array<{ relPath: string; data: Buffer }>,
+): Buffer {
+  const payloadParts: Buffer[] = [];
+  const indexMeta: Array<{ relPath: string; offset: number; size: number; sha1: Buffer }> = [];
+  let cursor = 0;
+
+  for (const file of files) {
+    const cleanRel = file.relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const sha1 = createHash('sha1').update(file.data).digest();
+    const inlineHeader = buildUncompressedPakEntryHeader(0, file.data.length, sha1);
+
+    indexMeta.push({
+      relPath: cleanRel,
+      offset: cursor,
+      size: file.data.length,
+      sha1,
+    });
+
+    payloadParts.push(inlineHeader, file.data);
+    cursor += inlineHeader.length + file.data.length;
+  }
+
+  const indexParts: Buffer[] = [];
+  indexParts.push(writeUtf8FString('../../../'));
+  const numEntriesBuf = Buffer.alloc(4);
+  numEntriesBuf.writeInt32LE(indexMeta.length, 0);
+  indexParts.push(numEntriesBuf);
+
+  for (const item of indexMeta) {
+    indexParts.push(writeUtf8FString(item.relPath));
+    indexParts.push(buildUncompressedPakEntryHeader(item.offset, item.size, item.sha1));
+  }
+
+  const indexBuf = Buffer.concat(indexParts);
+  const indexOffset = cursor;
+  const indexSize = indexBuf.length;
+  const indexHash = createHash('sha1').update(indexBuf).digest();
+
+  // FPakInfo v8: Guid(16) + bEncryptedIndex(1) + Magic(4) + Version(4) + IndexOffset(8) + IndexSize(8) + IndexHash(20) + bFrozen(1) + CompressionMethods(128) = 190 bytes
+  const footer = Buffer.alloc(190, 0);
+  footer.writeUInt8(0, 16); // bEncryptedIndex = 0
+  footer.writeUInt32LE(PAK_MAGIC, 17);
+  footer.writeInt32LE(8, 21); // Version = 8
+  footer.writeBigInt64LE(BigInt(indexOffset), 25);
+  footer.writeBigInt64LE(BigInt(indexSize), 33);
+  indexHash.copy(footer, 41, 0, 20);
+  footer.writeUInt8(0, 61); // bFrozen = 0
+
+  return Buffer.concat([...payloadParts, indexBuf, footer]);
+}
+
+export async function findUnrealContentBaseDir(gamePath: string): Promise<string> {
+  if (existsSync(join(gamePath, 'Content'))) {
+    return gamePath;
+  }
+  try {
+    const entries = await readdir(gamePath, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const sub = join(gamePath, entry.name);
+      if (existsSync(join(sub, 'Content'))) {
+        return sub;
+      }
+    }
+  } catch {
+    // Bỏ qua lỗi đọc thư mục
+  }
+  return gamePath;
+}
+
+export async function collectUnrealPakFiles(gamePath: string): Promise<{
+  contentBaseDir: string;
+  pakFiles: string[];
+  hasIoStore: boolean;
+}> {
+  const contentBaseDir = await findUnrealContentBaseDir(gamePath);
+  const paksDir = join(contentBaseDir, 'Content', 'Paks');
+  const pakFiles: string[] = [];
+  let hasIoStore = false;
+
+  if (!existsSync(paksDir)) {
+    return { contentBaseDir, pakFiles, hasIoStore };
+  }
+
+  try {
+    const items = await readdir(paksDir, { withFileTypes: true });
+    for (const item of items) {
+      if (!item.isFile()) continue;
+      const lower = item.name.toLowerCase();
+      if (lower.endsWith('.pak') && !/^hokavh_/i.test(lower)) {
+        pakFiles.push(join(paksDir, item.name));
+      } else if (lower.endsWith('.utoc') || lower.endsWith('.ucas')) {
+        hasIoStore = true;
+      }
+    }
+  } catch {
+    // Bỏ qua lỗi đọc thư mục Paks
+  }
+
+  return { contentBaseDir, pakFiles, hasIoStore };
+}
+
+export async function findLooseLocresFiles(gamePath: string): Promise<string[]> {
+  const found: string[] = [];
+  const walk = async (dir: string, depth: number) => {
+    if (depth > 6) return;
+    try {
+      const items = await readdir(dir, { withFileTypes: true });
+      for (const item of items) {
+        const full = join(dir, item.name);
+        if (item.isDirectory()) {
+          await walk(full, depth + 1);
+        } else if (item.isFile() && item.name.toLowerCase().endsWith('.locres')) {
+          found.push(full);
+        }
+      }
+    } catch {
+      // Bỏ qua
+    }
+  };
+  await walk(gamePath, 0);
+  return found;
+}
+
+export async function readLooseFileBuffer(filePath: string): Promise<Buffer> {
+  return readFile(filePath);
+}
+
+export function isPreferredEnglishLocresPath(relPath: string): boolean {
+  const norm = relPath.replace(/\\/g, '/').toLowerCase();
+  if (!norm.endsWith('.locres')) return false;
+  return (
+    norm.includes('/en/') ||
+    norm.includes('/en-') ||
+    norm.includes('/en_us/') ||
+    norm.includes('/english/') ||
+    !/\/(?:fr|de|es|it|ru|ja|ko|zh|pt|pl|tr|ar|th|vi|uk|cs|hu|nl|sv|da|fi|no)[-_/](?:|$)/i.test(norm)
+  );
+}
+
+export function getPakFileLabel(pakPath: string, innerPath: string, gamePath: string): string {
+  const relPak = pakPath.startsWith(gamePath)
+    ? pakPath.slice(gamePath.length).replace(/^[\\/]+/, '').replace(/\\/g, '/')
+    : basename(pakPath);
+  return `${relPak}::${innerPath}`;
+}

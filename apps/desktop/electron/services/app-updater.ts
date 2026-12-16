@@ -1,7 +1,7 @@
 import { app, BrowserWindow, shell } from 'electron';
 import { execFile, spawn } from 'node:child_process';
 import { createWriteStream, existsSync } from 'node:fs';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { getEnvConfig } from './env';
@@ -318,117 +318,115 @@ async function downloadFileWithProgress(
   return { downloadedBytes, totalBytes: totalBytes || downloadedBytes };
 }
 
-function buildHotPatchScript(params: {
+/**
+ * Tạo script .cmd siêu nhẹ (khởi chạy ~20ms, không chờ PowerShell/AMSI)
+ * Thực hiện hoán đổi file ngay trên cùng phân vùng (atomic move) rồi mở lại app tức thì.
+ */
+function buildFastHotSwapCmd(params: {
   targetPid: number;
-  stageDir: string;
-  resourcesDir: string;
+  stagedAsarPath: string;
+  targetAsarPath: string;
+  stagedUnpackedDir: string;
+  targetUnpackedDir: string;
   currentExePath: string;
-  patchFilePath: string;
+  installDirPath: string;
 }): string {
-  const stageDir = escapePowerShellSingleQuoted(params.stageDir);
-  const resourcesDir = escapePowerShellSingleQuoted(params.resourcesDir);
-  const currentExe = escapePowerShellSingleQuoted(params.currentExePath);
-  const patchFile = escapePowerShellSingleQuoted(params.patchFilePath);
-
+  const hasUnpacked = Boolean(params.stagedUnpackedDir);
   return [
-    '$ErrorActionPreference = "SilentlyContinue"',
-    `$targetPid = ${params.targetPid}`,
-    `$stageDir = '${stageDir}'`,
-    `$resourcesDir = '${resourcesDir}'`,
-    `$currentExe = '${currentExe}'`,
-    `$patchFile = '${patchFile}'`,
-    'for ($i = 0; $i -lt 120; $i++) {',
-    '  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }',
-    '  Start-Sleep -Milliseconds 50',
-    '}',
-    '$srcAsar = Join-Path $stageDir "app.asar"',
-    '$dstAsar = Join-Path $resourcesDir "app.asar"',
-    'if (Test-Path -LiteralPath $srcAsar) {',
-    '  for ($r = 0; $r -lt 40; $r++) {',
-    '    try {',
-    '      [System.IO.File]::Copy($srcAsar, $dstAsar, $true)',
-    '      break',
-    '    } catch {',
-    '      Start-Sleep -Milliseconds 50',
-    '    }',
-    '  }',
-    '}',
-    '$srcUnpacked = Join-Path $stageDir "app.asar.unpacked"',
-    'if (Test-Path -LiteralPath $srcUnpacked) {',
-    '  Copy-Item -LiteralPath $srcUnpacked -Destination $resourcesDir -Recurse -Force',
-    '}',
-    '$srcOverlay = Join-Path $stageDir "overlay"',
-    'if (Test-Path -LiteralPath $srcOverlay) {',
-    '  Copy-Item -LiteralPath $srcOverlay -Destination $resourcesDir -Recurse -Force',
-    '}',
-    'if (Test-Path -LiteralPath $currentExe) {',
-    '  Start-Process -FilePath $currentExe',
-    '}',
-    'Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue',
-    'Remove-Item -LiteralPath $patchFile -Force -ErrorAction SilentlyContinue',
-    'Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue',
+    '@echo off',
+    'chcp 65001 >nul',
+    'setlocal',
+    `set "SRC=${params.stagedAsarPath}"`,
+    `set "DST=${params.targetAsarPath}"`,
+    `set "EXE=${params.currentExePath}"`,
+    `set "DIR=${params.installDirPath}"`,
+    `set "PID=${params.targetPid}"`,
+    '',
+    'for /L %%i in (1,1,15) do (',
+    '  move /Y "%SRC%" "%DST%" >nul 2>&1',
+    '  if not errorlevel 1 goto swapped',
+    '  if %%i EQU 3 taskkill /F /PID %PID% >nul 2>&1',
+    '  ping -n 2 127.0.0.1 >nul 2>&1',
+    ')',
+    '',
+    ':swapped',
+    ...(hasUnpacked
+      ? [
+          `if exist "${params.stagedUnpackedDir}" (`,
+          `  robocopy "${params.stagedUnpackedDir}" "${params.targetUnpackedDir}" /E /IS /IT /R:2 /W:1 >nul 2>&1`,
+          `  rmdir /S /Q "${params.stagedUnpackedDir}" >nul 2>&1`,
+          ')',
+        ]
+      : []),
+    'if exist "%EXE%" start "" /D "%DIR%" "%EXE%"',
+    '(goto) 2>nul & del "%~f0"',
   ].join('\r\n');
 }
 
-function buildWindowsUpdateScript(params: {
+function buildFastPortableSwapCmd(params: {
   targetPid: number;
-  downloadedPath: string;
-  portableTargetPath: string;
+  stagedPortablePath: string;
+  targetPortablePath: string;
+}): string {
+  return [
+    '@echo off',
+    'chcp 65001 >nul',
+    'setlocal',
+    `set "SRC=${params.stagedPortablePath}"`,
+    `set "DST=${params.targetPortablePath}"`,
+    `set "PID=${params.targetPid}"`,
+    '',
+    'for /L %%i in (1,1,15) do (',
+    '  move /Y "%SRC%" "%DST%" >nul 2>&1',
+    '  if not errorlevel 1 goto swapped',
+    '  if %%i EQU 3 taskkill /F /PID %PID% >nul 2>&1',
+    '  ping -n 2 127.0.0.1 >nul 2>&1',
+    ')',
+    '',
+    ':swapped',
+    'if exist "%DST%" start "" "%DST%"',
+    '(goto) 2>nul & del "%~f0"',
+  ].join('\r\n');
+}
+
+function buildFastInstallerCmd(params: {
+  targetPid: number;
+  installerPath: string;
   currentExePath: string;
   installDirPath: string;
-  isPortable: boolean;
 }): string {
-  const downloaded = escapePowerShellSingleQuoted(params.downloadedPath);
-  const portableTarget = escapePowerShellSingleQuoted(params.portableTargetPath);
-  const currentExe = escapePowerShellSingleQuoted(params.currentExePath);
-  const installDir = escapePowerShellSingleQuoted(params.installDirPath);
-
-  if (params.isPortable) {
-    return [
-      '$ErrorActionPreference = "SilentlyContinue"',
-      `$targetPid = ${params.targetPid}`,
-      `$downloaded = '${downloaded}'`,
-      `$targetExe = '${portableTarget}'`,
-      'for ($i = 0; $i -lt 120; $i++) {',
-      '  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }',
-      '  Start-Sleep -Milliseconds 50',
-      '}',
-      'for ($retry = 0; $retry -lt 40; $retry++) {',
-      '  try {',
-      '    [System.IO.File]::Copy($downloaded, $targetExe, $true)',
-      '    break',
-      '  } catch {',
-      '    Start-Sleep -Milliseconds 75',
-      '  }',
-      '}',
-      'if (Test-Path -LiteralPath $targetExe) {',
-      '  Start-Process -FilePath $targetExe',
-      '}',
-      'Remove-Item -LiteralPath $downloaded -Force -ErrorAction SilentlyContinue',
-      'Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue',
-    ].join('\r\n');
-  }
-
   return [
-    '$ErrorActionPreference = "SilentlyContinue"',
-    `$targetPid = ${params.targetPid}`,
-    `$installer = '${downloaded}'`,
-    `$currentExe = '${currentExe}'`,
-    `$installDir = '${installDir}'`,
-    'for ($i = 0; $i -lt 120; $i++) {',
-    '  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }',
-    '  Start-Sleep -Milliseconds 50',
-    '}',
-    '$proc = Start-Process -FilePath $installer -ArgumentList "/S /D=$installDir" -Wait -PassThru',
-    'if (-not $proc -or $proc.ExitCode -ne 0) {',
-    '  $proc = Start-Process -FilePath $installer -Wait -PassThru',
-    '}',
-    'if (Test-Path -LiteralPath $currentExe) {',
-    '  Start-Process -FilePath $currentExe',
-    '}',
-    'Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue',
-    'Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue',
+    '@echo off',
+    'chcp 65001 >nul',
+    'setlocal',
+    `set "INST=${params.installerPath}"`,
+    `set "EXE=${params.currentExePath}"`,
+    `set "DIR=${params.installDirPath}"`,
+    `set "PID=${params.targetPid}"`,
+    '',
+    'for /L %%i in (1,1,15) do (',
+    '  tasklist /FI "PID eq %PID%" 2>nul | find "%PID%" >nul || goto runinst',
+    '  if %%i EQU 3 taskkill /F /PID %PID% >nul 2>&1',
+    '  ping -n 2 127.0.0.1 >nul 2>&1',
+    ')',
+    '',
+    ':runinst',
+    '"%INST%" /S /D=%DIR%',
+    'if errorlevel 1 "%INST%"',
+    'del /F /Q "%INST%" >nul 2>&1',
+    'if exist "%EXE%" start "" /D "%DIR%" "%EXE%"',
+    '(goto) 2>nul & del "%~f0"',
   ].join('\r\n');
+}
+
+function spawnDetachedCmd(cmdPath: string): void {
+  const child = spawn('cmd.exe', ['/d', '/s', '/c', `"${cmdPath}"`], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    windowsVerbatimArguments: true,
+  });
+  child.unref();
 }
 
 function exitQuicklyForUpdate(): void {
@@ -439,7 +437,7 @@ function exitQuicklyForUpdate(): void {
       }
     }
     app.exit(0);
-  }, 150);
+  }, 80);
 }
 
 async function extractZipOnWindows(archivePath: string, destinationDir: string): Promise<void> {
@@ -495,7 +493,7 @@ export async function downloadAndInstallUpdate(
   const { downloadedBytes, totalBytes } = await downloadFileWithProgress(
     parsed,
     destPath,
-    isHotPatch ? 92 : 99,
+    isHotPatch ? 90 : 97,
     isHotPatch ? 'Đang tải gói cập nhật nhanh...' : 'Đang tải bản cập nhật về máy...',
     onProgress,
   );
@@ -503,10 +501,10 @@ export async function downloadAndInstallUpdate(
   if (isHotPatch) {
     onProgress?.({
       phase: 'downloading',
-      percent: 95,
+      percent: 94,
       downloadedBytes,
       totalBytes,
-      message: 'Đang chuẩn bị gói cập nhật (< 3 giây)...',
+      message: 'Đang giải nén & chuẩn bị tệp sẵn sàng...',
     });
 
     const stageDir = join(updateDir, 'staged');
@@ -536,42 +534,68 @@ export async function downloadAndInstallUpdate(
       }
     }
 
-    if (!existsSync(join(stageDir, 'app.asar'))) {
+    const extractedAsar = join(stageDir, 'app.asar');
+    if (!existsSync(extractedAsar)) {
       throw new Error('Gói cập nhật nhanh không hợp lệ (thiếu app.asar).');
     }
+
+    onProgress?.({
+      phase: 'downloading',
+      percent: 98,
+      downloadedBytes,
+      totalBytes,
+      message: 'Đang chép sẵn vào thư mục cài đặt...',
+    });
+
+    const resourcesDir = process.resourcesPath;
+    const stagedAsarOnSameDrive = join(resourcesDir, '.hokavh-new-app.asar');
+    await rm(stagedAsarOnSameDrive, { force: true }).catch(() => undefined);
+    await cp(extractedAsar, stagedAsarOnSameDrive, { force: true });
+
+    // Overlay DLL không bị khóa bởi HOKAVH.exe -> cập nhật luôn trước khi thoát app
+    const extractedOverlay = join(stageDir, 'overlay');
+    if (existsSync(extractedOverlay)) {
+      await cp(extractedOverlay, join(resourcesDir, 'overlay'), {
+        recursive: true,
+        force: true,
+      }).catch(() => undefined);
+    }
+
+    const extractedUnpacked = join(stageDir, 'app.asar.unpacked');
+    let stagedUnpackedOnSameDrive = '';
+    if (existsSync(extractedUnpacked)) {
+      stagedUnpackedOnSameDrive = join(resourcesDir, '.hokavh-new-unpacked');
+      await rm(stagedUnpackedOnSameDrive, { recursive: true, force: true }).catch(() => undefined);
+      await cp(extractedUnpacked, stagedUnpackedOnSameDrive, { recursive: true, force: true });
+    }
+
+    await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
+    await rm(destPath, { force: true }).catch(() => undefined);
 
     onProgress?.({
       phase: 'installing',
       percent: 100,
       downloadedBytes,
       totalBytes,
-      message: 'Đang ghi đè nhanh và khởi động lại HOKAVH...',
+      message: 'Đang ghi đè tức thì và khởi động lại HOKAVH...',
     });
 
-    const scriptPath = join(updateDir, 'apply-hotupdate.ps1');
-    const scriptContent = buildHotPatchScript({
+    const cmdPath = join(updateDir, 'apply-hotupdate.cmd');
+    const cmdContent = buildFastHotSwapCmd({
       targetPid: process.pid,
-      stageDir,
-      resourcesDir: process.resourcesPath,
+      stagedAsarPath: stagedAsarOnSameDrive,
+      targetAsarPath: join(resourcesDir, 'app.asar'),
+      stagedUnpackedDir: stagedUnpackedOnSameDrive,
+      targetUnpackedDir: join(resourcesDir, 'app.asar.unpacked'),
       currentExePath: process.execPath,
-      patchFilePath: destPath,
+      installDirPath: dirname(process.execPath),
     });
 
-    await writeFile(scriptPath, `\uFEFF${scriptContent}`, 'utf8');
-
-    const helper = spawn(
-      'powershell.exe',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
-      {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-      },
-    );
-    helper.unref();
+    await writeFile(cmdPath, cmdContent, 'utf8');
+    spawnDetachedCmd(cmdPath);
 
     exitQuicklyForUpdate();
-    return { started: true, filePath: destPath };
+    return { started: true, filePath: stagedAsarOnSameDrive };
   }
 
   onProgress?.({
@@ -579,33 +603,41 @@ export async function downloadAndInstallUpdate(
     percent: 100,
     downloadedBytes,
     totalBytes,
-    message: 'Đang cài đè phiên bản mới và tự khởi động lại HOKAVH...',
+    message: 'Đang ghi đè phiên bản mới và tự khởi động lại HOKAVH...',
   });
 
   if (process.platform === 'win32') {
     const portableExe = process.env.PORTABLE_EXECUTABLE_FILE?.trim() ?? '';
-    const scriptPath = join(updateDir, 'apply-update.ps1');
-    const scriptContent = buildWindowsUpdateScript({
-      targetPid: process.pid,
-      downloadedPath: destPath,
-      portableTargetPath: portableExe,
-      currentExePath: process.execPath,
-      installDirPath: dirname(process.execPath),
-      isPortable: Boolean(portableExe),
-    });
+    const cmdPath = join(updateDir, 'apply-update.cmd');
 
-    await writeFile(scriptPath, `\uFEFF${scriptContent}`, 'utf8');
+    if (portableExe) {
+      const stagedPortable = join(dirname(portableExe), `.hokavh-new-${basename(portableExe)}`);
+      let finalStagePath = destPath;
+      try {
+        await cp(destPath, stagedPortable, { force: true });
+        await rm(destPath, { force: true }).catch(() => undefined);
+        finalStagePath = stagedPortable;
+      } catch {
+        // Nếu thư mục Portable không cho ghi trước, giữ file tạm trong TEMP
+      }
 
-    const helper = spawn(
-      'powershell.exe',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
-      {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-      },
-    );
-    helper.unref();
+      const cmdContent = buildFastPortableSwapCmd({
+        targetPid: process.pid,
+        stagedPortablePath: finalStagePath,
+        targetPortablePath: portableExe,
+      });
+      await writeFile(cmdPath, cmdContent, 'utf8');
+    } else {
+      const cmdContent = buildFastInstallerCmd({
+        targetPid: process.pid,
+        installerPath: destPath,
+        currentExePath: process.execPath,
+        installDirPath: dirname(process.execPath),
+      });
+      await writeFile(cmdPath, cmdContent, 'utf8');
+    }
+
+    spawnDetachedCmd(cmdPath);
   } else {
     const openError = await shell.openPath(destPath);
     if (openError) {

@@ -7,6 +7,13 @@ import { createGameBackup } from './game-backup';
 import { parseCsvRows, parseDelimitedRows } from './game-extraction';
 import { parseUnityAssetsFile, patchUnityAssetsBuffer } from './unity-assets';
 import type { MonoFieldEdit } from './unity-assets';
+import {
+  buildUncompressedUnrealPakBuffer,
+  extractUnrealPakEntryData,
+  findUnrealContentBaseDir,
+  patchLocresBuffer,
+  readUnrealPakIndex,
+} from './unreal-assets';
 import { patchZipEntries, readZipMatchedEntries } from './zip-archive';
 
 export type PackEntryInput = {
@@ -776,6 +783,7 @@ export async function buildLocalizationPackage(
     const byFile = new Map<string, PackEntryInput[]>();
     const unityAssetGroups = new Map<string, Map<string, PackEntryInput[]>>();
     const zipGroups = new Map<string, Map<string, PackEntryInput[]>>();
+    const unrealPakGroups = new Map<string, Map<string, PackEntryInput[]>>();
 
     for (const entry of preparedEntries) {
       const sepIdx = entry.file.indexOf('::');
@@ -785,6 +793,16 @@ export async function buildLocalizationPackage(
         const lowerPrefix = archiveOrAssetRel.toLowerCase();
 
         if (
+          lowerPrefix.endsWith('.pak') &&
+          existsSync(join(input.gamePath, archiveOrAssetRel))
+        ) {
+          const pakInnerMap =
+            unrealPakGroups.get(archiveOrAssetRel) ?? new Map<string, PackEntryInput[]>();
+          const list = pakInnerMap.get(innerName) ?? [];
+          list.push(entry);
+          pakInnerMap.set(innerName, list);
+          unrealPakGroups.set(archiveOrAssetRel, pakInnerMap);
+        } else if (
           (lowerPrefix.endsWith('.nw') ||
             lowerPrefix.endsWith('.love') ||
             lowerPrefix.endsWith('.zip')) &&
@@ -807,6 +825,115 @@ export async function buildLocalizationPackage(
         const list = byFile.get(entry.file) ?? [];
         list.push(entry);
         byFile.set(entry.file, list);
+      }
+    }
+
+    if (unrealPakGroups.size > 0) {
+      const patchedPakEntries: Array<{ relPath: string; data: Buffer }> = [];
+
+      for (const [pakRel, innerMap] of unrealPakGroups.entries()) {
+        try {
+          const srcPakPath = join(input.gamePath, pakRel);
+          const scan = await readUnrealPakIndex(srcPakPath);
+          if (scan.error || scan.entries.length === 0) continue;
+
+          const pakEntryByLower = new Map(
+            scan.entries.map((e) => [e.path.toLowerCase(), e]),
+          );
+
+          for (const [innerName, itemEntries] of innerMap.entries()) {
+            const matchedPakEntry = pakEntryByLower.get(innerName.toLowerCase());
+            if (!matchedPakEntry) continue;
+
+            try {
+              const origBuf = await extractUnrealPakEntryData(srcPakPath, matchedPakEntry);
+              const lowerInner = innerName.toLowerCase();
+
+              if (lowerInner.endsWith('.locres')) {
+                const transByNsKey = new Map<string, string>();
+                for (const item of itemEntries) {
+                  const m = item.context.match(/^UE LocRes \[(.*?)::(.*?)\]$/);
+                  if (m) {
+                    transByNsKey.set(`${m[1]}::${m[2]}`, item.target);
+                  }
+                }
+                const patchedLocres = patchLocresBuffer(origBuf, transByNsKey);
+                if (patchedLocres.patchedCount > 0) {
+                  patchedPakEntries.push({
+                    relPath: matchedPakEntry.path,
+                    data: patchedLocres.buffer,
+                  });
+                }
+              } else if (lowerInner.endsWith('.json')) {
+                const parsed = JSON.parse(origBuf.toString('utf8')) as unknown;
+                let updated = false;
+                for (const item of itemEntries) {
+                  if (setNestedJsonValue(parsed, item.context, item.target)) {
+                    updated = true;
+                  }
+                }
+                if (updated) {
+                  patchedPakEntries.push({
+                    relPath: matchedPakEntry.path,
+                    data: Buffer.from(JSON.stringify(parsed, null, 2), 'utf8'),
+                  });
+                }
+              } else if (lowerInner.endsWith('.po')) {
+                const transMap = new Map(itemEntries.map((e) => [e.source, e.target]));
+                const patchedPo = patchPoContent(origBuf.toString('utf8'), transMap);
+                if (patchedPo.updated) {
+                  patchedPakEntries.push({
+                    relPath: matchedPakEntry.path,
+                    data: Buffer.from(patchedPo.text, 'utf8'),
+                  });
+                }
+              } else if (lowerInner.endsWith('.csv')) {
+                const rawCsv = origBuf.toString('utf8');
+                const hasBom = rawCsv.startsWith('\uFEFF');
+                const rows = parseCsvRows(hasBom ? rawCsv.slice(1) : rawCsv);
+                let updatedCsv = false;
+                for (const item of itemEntries) {
+                  const match = item.context.match(/^CSV\[(\d+),(\d+)\]$/);
+                  if (!match?.[1] || !match[2]) continue;
+                  const r = Number.parseInt(match[1], 10);
+                  const c = Number.parseInt(match[2], 10);
+                  if (rows[r] && c < rows[r].length) {
+                    rows[r][c] = item.target;
+                    updatedCsv = true;
+                  }
+                }
+                if (updatedCsv) {
+                  patchedPakEntries.push({
+                    relPath: matchedPakEntry.path,
+                    data: Buffer.from((hasBom ? '\uFEFF' : '') + serializeCsvRows(rows), 'utf8'),
+                  });
+                }
+              }
+            } catch {
+              continue;
+            }
+          }
+        } catch {
+          continue;
+        }
+      }
+
+      if (patchedPakEntries.length > 0) {
+        const contentBaseDir = await findUnrealContentBaseDir(input.gamePath);
+        const relContentBase = relative(input.gamePath, contentBaseDir).replace(/\\/g, '/');
+        const modPakRel = relContentBase
+          ? `${relContentBase}/Content/Paks/~mods/HOKAVH_Vi_P.pak`
+          : 'Content/Paks/~mods/HOKAVH_Vi_P.pak';
+
+        const modPakBuf = buildUncompressedUnrealPakBuffer(patchedPakEntries);
+        const destModPak = join(payloadDir, modPakRel);
+        await mkdir(dirname(destModPak), { recursive: true });
+        await writeFile(destModPak, modPakBuf);
+        manifestFiles.push({
+          packageRelative: modPakRel,
+          gameRelative: modPakRel,
+          mode: 'add',
+        });
       }
     }
 
@@ -1232,6 +1359,31 @@ export async function buildLocalizationPackage(
         } catch {
           // Fall through
         }
+      } else if (lower.endsWith('.locres')) {
+        try {
+          const origBuf = await readFile(srcPath);
+          const transByNsKey = new Map<string, string>();
+          for (const item of fileEntries) {
+            const m = item.context.match(/^UE LocRes \[(.*?)::(.*?)\]$/);
+            if (m) {
+              transByNsKey.set(`${m[1]}::${m[2]}`, item.target);
+            }
+          }
+          const patchedLocres = patchLocresBuffer(origBuf, transByNsKey);
+          if (patchedLocres.patchedCount > 0) {
+            const destLocres = join(payloadDir, relFile);
+            await mkdir(dirname(destLocres), { recursive: true });
+            await writeFile(destLocres, patchedLocres.buffer);
+            manifestFiles.push({
+              packageRelative: relFile,
+              gameRelative: relFile,
+              mode: 'replace',
+            });
+            continue;
+          }
+        } catch {
+          // Fall through
+        }
       } else if (lower.endsWith('.po')) {
         try {
           const rawPo = await readFile(srcPath, 'utf8');
@@ -1309,10 +1461,13 @@ export async function buildLocalizationPackage(
     }
 
     const proxyName = input.overlayProxyName === 'dxgi.dll' ? 'dxgi.dll' : 'version.dll';
-    const unrealWin64Dir = join(input.gamePath, 'Binaries', 'Win64');
+    const unrealContentBase =
+      input.engine === 'Unreal Engine' ? await findUnrealContentBaseDir(input.gamePath) : input.gamePath;
+    const unrealWin64Dir = join(unrealContentBase, 'Binaries', 'Win64');
+    const relUnrealWin64 = relative(input.gamePath, unrealWin64Dir).replace(/\\/g, '/');
     const relPrefix =
       input.engine === 'Unreal Engine' && existsSync(unrealWin64Dir)
-        ? 'Binaries/Win64/'
+        ? `${relUnrealWin64}/`
         : '';
 
     const dllRel = `${relPrefix}${proxyName}`;
