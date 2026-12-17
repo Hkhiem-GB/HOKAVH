@@ -937,7 +937,7 @@ export async function buildLocalizationPackage(
       const patchedPakEntries: Array<{ relPath: string; data: Buffer }> = [];
       const contentBaseDir = await findUnrealContentBaseDir(input.gamePath);
       const relContentBase = relative(input.gamePath, contentBaseDir).replace(/\\/g, '/');
-      let maxSourcePakVersion = 11;
+      let detectedPakVersion = 0;
 
       for (const [pakRel, innerMap] of unrealPakGroups.entries()) {
         try {
@@ -945,7 +945,7 @@ export async function buildLocalizationPackage(
           const scan = await readUnrealPakIndex(srcPakPath);
           if (scan.error || scan.entries.length === 0) continue;
           if (scan.version > 0) {
-            maxSourcePakVersion = scan.version >= 10 ? 11 : 8;
+            detectedPakVersion = Math.max(detectedPakVersion, scan.version);
           }
 
           const pakEntryByLower = new Map(
@@ -1118,8 +1118,15 @@ export async function buildLocalizationPackage(
           ? `${relContentBase}/Content/Paks/HOKAVH_Vi_999_P.pak`
           : 'Content/Paks/HOKAVH_Vi_999_P.pak';
 
+        const targetPakVersion =
+          detectedPakVersion >= 12
+            ? 12
+            : detectedPakVersion > 0 && detectedPakVersion < 10
+              ? 8
+              : 11;
+
         const modPakBuf = buildUncompressedUnrealPakBuffer(patchedPakEntries, {
-          pakVersion: maxSourcePakVersion,
+          pakVersion: targetPakVersion,
         });
         const destModPak = join(payloadDir, modPakRel);
         await mkdir(dirname(destModPak), { recursive: true });

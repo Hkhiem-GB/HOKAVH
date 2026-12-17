@@ -1178,6 +1178,14 @@ function buildEncodedUncompressedPakEntry(offset: number, size: number): Buffer 
   return Buffer.concat(parts);
 }
 
+function writeUtf8StringNoNull(text: string): Buffer {
+  const bytes = Buffer.from(text, 'utf8');
+  const buf = Buffer.alloc(4 + bytes.length);
+  buf.writeInt32LE(bytes.length, 0);
+  bytes.copy(buf, 4);
+  return buf;
+}
+
 function serializePakDirectoryIndex(
   dirGroups: Map<string, Array<{ fileName: string; encodedOffset: number }>>,
 ): Buffer {
@@ -1187,12 +1195,13 @@ function serializePakDirectoryIndex(
   parts.push(dirCountBuf);
 
   for (const [dirName, items] of dirGroups.entries()) {
+    // DirName kết thúc bằng '\0', còn FileName bên trong FDI/PHI của UE5 không mang '\0' cuối
     parts.push(writeUtf8FString(dirName));
     const fcBuf = Buffer.alloc(4);
     fcBuf.writeInt32LE(items.length, 0);
     parts.push(fcBuf);
     for (const item of items) {
-      parts.push(writeUtf8FString(item.fileName));
+      parts.push(writeUtf8StringNoNull(item.fileName));
       const eoBuf = Buffer.alloc(4);
       eoBuf.writeInt32LE(item.encodedOffset, 0);
       parts.push(eoBuf);
@@ -1205,7 +1214,9 @@ export function buildUncompressedUnrealPakBuffer(
   files: Array<{ relPath: string; data: Buffer }>,
   options?: { pakVersion?: number },
 ): Buffer {
-  const useV11 = (options?.pakVersion ?? 11) >= 10;
+  const requestedVer = options?.pakVersion ?? 11;
+  const useV11 = requestedVer >= 10;
+  const resolvedV11Version = requestedVer >= 12 ? 12 : 11;
   const payloadParts: Buffer[] = [];
   const indexMeta: Array<{ relPath: string; offset: number; size: number; sha1: Buffer }> = [];
   let cursor = 0;
@@ -1256,11 +1267,12 @@ export function buildUncompressedUnrealPakBuffer(
     return Buffer.concat([...payloadParts, indexBuf, footer]);
   }
 
-  // UE4.26+ & UE5 (Pak v11): EncodedPakEntries + PathHashIndex + FullDirectoryIndex + 221-byte FPakInfo
+  // UE4.26+ & UE5 (Pak v11/v12): EncodedPakEntries + NonEncodedFiles(0) + PathHashIndex + FullDirectoryIndex + 221-byte FPakInfo
   const pathHashSeed = 0x302b758dn;
   const encodedParts: Buffer[] = [];
   let encodedCursor = 0;
   const dirGroups = new Map<string, Array<{ fileName: string; encodedOffset: number }>>();
+  dirGroups.set('/', []);
   const pathHashes: Array<{ hash: bigint; encodedOffset: number }> = [];
 
   for (const item of indexMeta) {
@@ -1272,6 +1284,19 @@ export function buildUncompressedUnrealPakBuffer(
     const lastSlash = item.relPath.lastIndexOf('/');
     const dirName = lastSlash >= 0 ? item.relPath.slice(0, lastSlash + 1) : '/';
     const fileName = lastSlash >= 0 ? item.relPath.slice(lastSlash + 1) : item.relPath;
+
+    // Bổ sung các thư mục cha rỗng (giống UnrealPak) để IterateDirectory / FindPrunedDirectory duyệt chuẩn
+    if (lastSlash >= 0) {
+      const segments = item.relPath.slice(0, lastSlash).split('/').filter(Boolean);
+      let prefix = '';
+      for (const seg of segments) {
+        prefix += `${seg}/`;
+        if (!dirGroups.has(prefix)) {
+          dirGroups.set(prefix, []);
+        }
+      }
+    }
+
     const list = dirGroups.get(dirName) ?? [];
     list.push({ fileName, encodedOffset: encOffset });
     dirGroups.set(dirName, list);
@@ -1327,6 +1352,9 @@ export function buildUncompressedUnrealPakBuffer(
   const encSizeBuf = Buffer.alloc(4);
   encSizeBuf.writeInt32LE(encodedBuf.length, 0);
 
+  // 4 byte cuối IndexHeader là Files.Num() = 0 (non-encoded entries); thiếu 4 byte này UE5 sẽ hit EOF khi LoadIndex
+  const nonEncodedCountBuf = Buffer.alloc(4, 0);
+
   idxParts.push(
     entryCountBuf,
     seedBuf,
@@ -1338,6 +1366,7 @@ export function buildUncompressedUnrealPakBuffer(
     fdiHash,
     encSizeBuf,
     encodedBuf,
+    nonEncodedCountBuf,
   );
 
   const indexBuf = Buffer.concat(idxParts);
@@ -1345,11 +1374,11 @@ export function buildUncompressedUnrealPakBuffer(
   const indexSize = indexBuf.length;
   const indexHash = createHash('sha1').update(indexBuf).digest();
 
-  // FPakInfo v11 chuẩn: Guid(16) + bEncryptedIndex(1) + Magic(4) + Version(4) + IndexOffset(8) + IndexSize(8) + IndexHash(20) + CompressionMethods(160) = 221 bytes
+  // FPakInfo v11/v12 chuẩn: Guid(16) + bEncryptedIndex(1) + Magic(4) + Version(4) + IndexOffset(8) + IndexSize(8) + IndexHash(20) + CompressionMethods(160) = 221 bytes
   const footer = Buffer.alloc(221, 0);
   footer.writeUInt8(0, 16);
   footer.writeUInt32LE(PAK_MAGIC, 17);
-  footer.writeInt32LE(11, 21);
+  footer.writeInt32LE(resolvedV11Version, 21);
   footer.writeBigInt64LE(BigInt(indexOffset), 25);
   footer.writeBigInt64LE(BigInt(indexSize), 33);
   indexHash.copy(footer, 41, 0, 20);
