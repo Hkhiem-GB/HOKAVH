@@ -13,9 +13,10 @@
   gap: 16px;
   flex-wrap: wrap;
   padding: 16px 20px;
-  border: 1px solid rgba(229, 72, 77, 0.24);
-  border-radius: 10px;
-  background: linear-gradient(135deg, rgba(229, 72, 77, 0.09), rgba(23, 26, 33, 0.95));
+  border: 1px solid rgba(229, 72, 77, 0.28);
+  border-radius: 12px;
+  background: linear-gradient(135deg, rgba(229, 72, 77, 0.13) 0%, rgba(25, 31, 44, 0.92) 55%, rgba(21, 25, 35, 0.98) 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 8px 24px rgba(0, 0, 0, 0.22);
 }
 
 .workspace-banner-info {
@@ -47,20 +48,28 @@
 .workspace-select,
 .workspace-input,
 .workspace-textarea {
-  padding: 9px 12px;
+  padding: 10px 12px;
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: 8px;
   color: var(--text-primary);
-  background: var(--bg-primary);
+  background: rgba(11, 14, 20, 0.78);
   font-size: 12px;
   outline: none;
-  transition: border-color 150ms ease;
+  transition: border-color 150ms ease, box-shadow 150ms ease, background 150ms ease;
+}
+
+.workspace-select:hover,
+.workspace-input:hover,
+.workspace-textarea:hover {
+  border-color: var(--border-strong);
 }
 
 .workspace-select:focus,
 .workspace-input:focus,
 .workspace-textarea:focus {
   border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(229, 72, 77, 0.16);
+  background: rgba(11, 14, 20, 0.95);
 }
 
 .workspace-textarea {

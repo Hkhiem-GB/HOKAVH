@@ -923,12 +923,16 @@ export async function buildLocalizationPackage(
       const patchedPakEntries: Array<{ relPath: string; data: Buffer }> = [];
       const contentBaseDir = await findUnrealContentBaseDir(input.gamePath);
       const relContentBase = relative(input.gamePath, contentBaseDir).replace(/\\/g, '/');
+      let maxSourcePakVersion = 11;
 
       for (const [pakRel, innerMap] of unrealPakGroups.entries()) {
         try {
           const srcPakPath = join(input.gamePath, pakRel);
           const scan = await readUnrealPakIndex(srcPakPath);
           if (scan.error || scan.entries.length === 0) continue;
+          if (scan.version > 0) {
+            maxSourcePakVersion = scan.version >= 10 ? 11 : 8;
+          }
 
           const pakEntryByLower = new Map(
             scan.entries.map((e) => [e.path.toLowerCase(), e]),
@@ -1024,11 +1028,14 @@ export async function buildLocalizationPackage(
       }
 
       if (patchedPakEntries.length > 0) {
+        // Đặt trực tiếp trong Content/Paks/*_P.pak để mọi bản Unreal Engine 4/5 (kể cả game không quét ~mods) tự động nạp ưu tiên cao hơn gói gốc
         const modPakRel = relContentBase
-          ? `${relContentBase}/Content/Paks/~mods/HOKAVH_Vi_P.pak`
-          : 'Content/Paks/~mods/HOKAVH_Vi_P.pak';
+          ? `${relContentBase}/Content/Paks/HOKAVH_Vi_999_P.pak`
+          : 'Content/Paks/HOKAVH_Vi_999_P.pak';
 
-        const modPakBuf = buildUncompressedUnrealPakBuffer(patchedPakEntries);
+        const modPakBuf = buildUncompressedUnrealPakBuffer(patchedPakEntries, {
+          pakVersion: maxSourcePakVersion,
+        });
         const destModPak = join(payloadDir, modPakRel);
         await mkdir(dirname(destModPak), { recursive: true });
         await writeFile(destModPak, modPakBuf);
@@ -1799,7 +1806,7 @@ export async function installLocalizationPackage(params: {
 
 export async function uninstallLocalizationPackage(params: {
   gamePath: string;
-}): Promise<{ removedFilesCount: number; backupFolderPath?: string }> {
+}): Promise<{ removedFilesCount: number; backupFolderPath?: string; deletedBackup?: boolean }> {
   const receiptPath = join(params.gamePath, '.hokavh-installed.json');
   if (!existsSync(receiptPath)) {
     return { removedFilesCount: 0 };
@@ -1833,6 +1840,21 @@ export async function uninstallLocalizationPackage(params: {
     }
   }
 
+  // Tự động dọn dẹp thư mục sao lưu tạm sinh ra khi cài đặt để tối ưu dung lượng ổ đĩa
+  let deletedBackup = false;
+  if (
+    receipt.backupFolderPath &&
+    existsSync(receipt.backupFolderPath) &&
+    existsSync(join(receipt.backupFolderPath, 'manifest.json'))
+  ) {
+    try {
+      await rm(receipt.backupFolderPath, { recursive: true, force: true });
+      deletedBackup = true;
+    } catch {
+      deletedBackup = false;
+    }
+  }
+
   // Dọn thư mục game/tl/vietnamese nếu trống
   const renpyTlDir = join(params.gamePath, 'game', 'tl', 'vietnamese');
   if (existsSync(renpyTlDir)) {
@@ -1859,6 +1881,7 @@ export async function uninstallLocalizationPackage(params: {
   return {
     removedFilesCount,
     backupFolderPath: receipt.backupFolderPath,
+    deletedBackup,
   };
 }
 

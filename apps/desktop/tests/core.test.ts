@@ -18,7 +18,13 @@ import {
   inspectFontBuffer,
   VIETNAMESE_REQUIRED_CHARS,
 } from '../electron/services/font-inspector';
-import { buildLocresV2Buffer, parseLocresBuffer } from '../electron/services/unreal-assets';
+import {
+  buildLocresV2Buffer,
+  buildUncompressedUnrealPakBuffer,
+  extractUnrealPakEntryData,
+  parseLocresBuffer,
+  readUnrealPakIndex,
+} from '../electron/services/unreal-assets';
 import type { TranslationEntry } from '../src/types/workspace';
 import { buildTranslationPlan } from '../src/utils/translation-memory';
 import {
@@ -267,4 +273,35 @@ test('Translation Memory reuses same-context matches and preserves cross-context
   assert.equal(plan.instantMatches[0]?.target, 'Lưu lại');
   assert.equal(plan.crossContextPending.length, 1);
   assert.equal(plan.crossContextPending[0]?.id, 'diff-ctx-short');
+});
+
+test('Unreal Pak v11 (UE5) and v8 (UE4) builders round-trip LocRes files accurately', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hokavh-pak-'));
+  try {
+    const locBuf = buildLocresV2Buffer([
+      { namespace: 'Menu', key: 'Start', source: 'Start Game', target: 'Vào Trận' },
+    ]);
+
+    for (const ver of [11, 8] as const) {
+      const pakBuf = buildUncompressedUnrealPakBuffer(
+        [{ relPath: 'RaccoonGame/Content/Localization/Game/en/Game.locres', data: locBuf }],
+        { pakVersion: ver },
+      );
+      const pakPath = join(dir, `test-v${ver}_P.pak`);
+      await writeFile(pakPath, pakBuf);
+
+      const scan = await readUnrealPakIndex(pakPath);
+      assert.equal(scan.error, undefined);
+      assert.equal(scan.version, ver);
+      assert.equal(scan.entries.length, 1);
+      assert.equal(scan.entries[0]?.path, 'RaccoonGame/Content/Localization/Game/en/Game.locres');
+
+      const extracted = await extractUnrealPakEntryData(pakPath, scan.entries[0]!);
+      const parsed = parseLocresBuffer(extracted);
+      assert.ok(parsed);
+      assert.equal(parsed.entries[0]?.text, 'Vào Trận');
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

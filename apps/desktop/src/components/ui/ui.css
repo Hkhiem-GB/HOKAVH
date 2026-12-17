@@ -40,21 +40,26 @@
 
 .ui-button-primary {
     color: white;
-    background: #d83d43;
-    border-color: #e5484d;
+    background: linear-gradient(180deg, #ee545a 0%, #cf343b 100%);
+    border-color: rgba(255, 133, 137, 0.45);
+    box-shadow: 0 4px 14px rgba(229, 72, 77, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.18);
 }
 
 .ui-button-primary:hover:not(:disabled) {
-    background: #ee5258;
+    background: linear-gradient(180deg, #f6656b 0%, #dc3e45 100%);
+    box-shadow: 0 6px 18px rgba(229, 72, 77, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+    transform: translateY(-1px);
 }
 
 .ui-button-secondary {
-    background: var(--bg-tertiary);
-    border-color: var(--border);
+    background: linear-gradient(180deg, #212838 0%, #1a202d 100%);
+    border-color: var(--border-strong);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }
 
 .ui-button-secondary:hover:not(:disabled) {
-    background: #262c37;
+    background: linear-gradient(180deg, #283044 0%, #202736 100%);
+    border-color: rgba(255, 255, 255, 0.2);
 }
 
 .ui-button-outline {
@@ -111,9 +116,11 @@
 
 .ui-card {
     min-width: 0;
-    background: var(--bg-secondary);
+    background: linear-gradient(180deg, rgba(25, 30, 42, 0.96) 0%, rgba(20, 24, 34, 0.98) 100%);
     border: 1px solid var(--border);
-    border-radius: 9px;
+    border-radius: 12px;
+    box-shadow: var(--surface-shadow);
+    transition: border-color 180ms ease, box-shadow 180ms ease, transform 180ms ease;
 }
 
 .ui-card-padding-none {

@@ -617,6 +617,13 @@ export default function PackagingPage({
                 Tệp đã tạo:{' '}
                 {activeBuiltPackage.filesWritten.join(', ') || 'hokapack-manifest.json'}
               </div>
+              {activeBuiltPackage.engine === 'Unreal Engine' && (
+                <div style={{ marginTop: 6, fontSize: 11, color: '#9ed6ff' }}>
+                  Lưu ý Unreal Engine: Bản Việt hóa thay thế gói ngôn ngữ English (en) qua tệp{' '}
+                  <span className="workspace-code">Content/Paks/HOKAVH_Vi_999_P.pak</span> — hãy
+                  chọn ngôn ngữ English trong cài đặt game để hiển thị Tiếng Việt.
+                </div>
+              )}
               {exportedZipResult && (
                 <div style={{ marginTop: 8, fontSize: 12 }}>
                   <strong>Đã xuất gói chia sẻ cho bạn bè:</strong>{' '}

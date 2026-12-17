@@ -1073,9 +1073,79 @@ function buildUncompressedPakEntryHeader(
   return buf;
 }
 
+function hashPakPathV11(lowerRelPath: string, pathHashSeed: bigint): bigint {
+  let hash = (0xcbf29ce484222325n + pathHashSeed) & 0xffffffffffffffffn;
+  const prime = 0x100000001b3n;
+  const utf16 = Buffer.from(lowerRelPath, 'utf16le');
+  for (let i = 0; i < utf16.length; i += 1) {
+    hash = ((hash ^ BigInt(utf16[i]!)) * prime) & 0xffffffffffffffffn;
+  }
+  return hash;
+}
+
+function buildEncodedUncompressedPakEntry(offset: number, size: number): Buffer {
+  const fitOffset32 = offset >= 0 && offset <= 0xffffffff;
+  const fitSize32 = size >= 0 && size <= 0xffffffff;
+  let bitfield = 1 << 29; // size32 flag bit (cùng layout UE5 cho uncompressed)
+  if (fitOffset32) bitfield |= 1 << 31;
+  if (fitSize32) bitfield |= 1 << 30;
+
+  const parts: Buffer[] = [];
+  const bfBuf = Buffer.alloc(4);
+  bfBuf.writeUInt32LE(bitfield >>> 0, 0);
+  parts.push(bfBuf);
+
+  if (fitOffset32) {
+    const b = Buffer.alloc(4);
+    b.writeUInt32LE(offset >>> 0, 0);
+    parts.push(b);
+  } else {
+    const b = Buffer.alloc(8);
+    b.writeBigInt64LE(BigInt(offset), 0);
+    parts.push(b);
+  }
+
+  if (fitSize32) {
+    const b = Buffer.alloc(4);
+    b.writeUInt32LE(size >>> 0, 0);
+    parts.push(b);
+  } else {
+    const b = Buffer.alloc(8);
+    b.writeBigInt64LE(BigInt(size), 0);
+    parts.push(b);
+  }
+
+  return Buffer.concat(parts);
+}
+
+function serializePakDirectoryIndex(
+  dirGroups: Map<string, Array<{ fileName: string; encodedOffset: number }>>,
+): Buffer {
+  const parts: Buffer[] = [];
+  const dirCountBuf = Buffer.alloc(4);
+  dirCountBuf.writeInt32LE(dirGroups.size, 0);
+  parts.push(dirCountBuf);
+
+  for (const [dirName, items] of dirGroups.entries()) {
+    parts.push(writeUtf8FString(dirName));
+    const fcBuf = Buffer.alloc(4);
+    fcBuf.writeInt32LE(items.length, 0);
+    parts.push(fcBuf);
+    for (const item of items) {
+      parts.push(writeUtf8FString(item.fileName));
+      const eoBuf = Buffer.alloc(4);
+      eoBuf.writeInt32LE(item.encodedOffset, 0);
+      parts.push(eoBuf);
+    }
+  }
+  return Buffer.concat(parts);
+}
+
 export function buildUncompressedUnrealPakBuffer(
   files: Array<{ relPath: string; data: Buffer }>,
+  options?: { pakVersion?: number },
 ): Buffer {
+  const useV11 = (options?.pakVersion ?? 11) >= 10;
   const payloadParts: Buffer[] = [];
   const indexMeta: Array<{ relPath: string; offset: number; size: number; sha1: Buffer }> = [];
   let cursor = 0;
@@ -1096,33 +1166,135 @@ export function buildUncompressedUnrealPakBuffer(
     cursor += inlineHeader.length + file.data.length;
   }
 
-  const indexParts: Buffer[] = [];
-  indexParts.push(writeUtf8FString('../../../'));
-  const numEntriesBuf = Buffer.alloc(4);
-  numEntriesBuf.writeInt32LE(indexMeta.length, 0);
-  indexParts.push(numEntriesBuf);
+  if (!useV11) {
+    // UE4 (v8): 189-byte FPakInfo (không có byte bFrozen như v9)
+    const indexParts: Buffer[] = [];
+    indexParts.push(writeUtf8FString('../../../'));
+    const numEntriesBuf = Buffer.alloc(4);
+    numEntriesBuf.writeInt32LE(indexMeta.length, 0);
+    indexParts.push(numEntriesBuf);
 
-  for (const item of indexMeta) {
-    indexParts.push(writeUtf8FString(item.relPath));
-    indexParts.push(buildUncompressedPakEntryHeader(item.offset, item.size, item.sha1));
+    for (const item of indexMeta) {
+      indexParts.push(writeUtf8FString(item.relPath));
+      indexParts.push(buildUncompressedPakEntryHeader(item.offset, item.size, item.sha1));
+    }
+
+    const indexBuf = Buffer.concat(indexParts);
+    const indexOffset = cursor;
+    const indexSize = indexBuf.length;
+    const indexHash = createHash('sha1').update(indexBuf).digest();
+
+    // FPakInfo v8 chuẩn: Guid(16) + bEncryptedIndex(1) + Magic(4) + Version(4) + IndexOffset(8) + IndexSize(8) + IndexHash(20) + CompressionMethods(128) = 189 bytes
+    const footer = Buffer.alloc(189, 0);
+    footer.writeUInt8(0, 16);
+    footer.writeUInt32LE(PAK_MAGIC, 17);
+    footer.writeInt32LE(8, 21);
+    footer.writeBigInt64LE(BigInt(indexOffset), 25);
+    footer.writeBigInt64LE(BigInt(indexSize), 33);
+    indexHash.copy(footer, 41, 0, 20);
+
+    return Buffer.concat([...payloadParts, indexBuf, footer]);
   }
 
-  const indexBuf = Buffer.concat(indexParts);
+  // UE4.26+ & UE5 (Pak v11): EncodedPakEntries + PathHashIndex + FullDirectoryIndex + 221-byte FPakInfo
+  const pathHashSeed = 0x302b758dn;
+  const encodedParts: Buffer[] = [];
+  let encodedCursor = 0;
+  const dirGroups = new Map<string, Array<{ fileName: string; encodedOffset: number }>>();
+  const pathHashes: Array<{ hash: bigint; encodedOffset: number }> = [];
+
+  for (const item of indexMeta) {
+    const encEntry = buildEncodedUncompressedPakEntry(item.offset, item.size);
+    const encOffset = encodedCursor;
+    encodedParts.push(encEntry);
+    encodedCursor += encEntry.length;
+
+    const lastSlash = item.relPath.lastIndexOf('/');
+    const dirName = lastSlash >= 0 ? item.relPath.slice(0, lastSlash + 1) : '/';
+    const fileName = lastSlash >= 0 ? item.relPath.slice(lastSlash + 1) : item.relPath;
+    const list = dirGroups.get(dirName) ?? [];
+    list.push({ fileName, encodedOffset: encOffset });
+    dirGroups.set(dirName, list);
+
+    pathHashes.push({
+      hash: hashPakPathV11(item.relPath.toLowerCase(), pathHashSeed),
+      encodedOffset: encOffset,
+    });
+  }
+
+  const encodedBuf = Buffer.concat(encodedParts);
+  const fullDirBuf = serializePakDirectoryIndex(dirGroups);
+
+  const phiMapParts: Buffer[] = [];
+  const phiCountBuf = Buffer.alloc(4);
+  phiCountBuf.writeInt32LE(pathHashes.length, 0);
+  phiMapParts.push(phiCountBuf);
+  for (const ph of pathHashes) {
+    const rec = Buffer.alloc(12);
+    rec.writeBigUInt64LE(ph.hash, 0);
+    rec.writeInt32LE(ph.encodedOffset, 8);
+    phiMapParts.push(rec);
+  }
+  const pathHashIndexBuf = Buffer.concat([...phiMapParts, fullDirBuf]);
+
+  const phiOffset = cursor;
+  const phiSize = pathHashIndexBuf.length;
+  const phiHash = createHash('sha1').update(pathHashIndexBuf).digest();
+  cursor += phiSize;
+
+  const fdiOffset = cursor;
+  const fdiSize = fullDirBuf.length;
+  const fdiHash = createHash('sha1').update(fullDirBuf).digest();
+  cursor += fdiSize;
+
+  const idxParts: Buffer[] = [];
+  idxParts.push(writeUtf8FString('../../../'));
+  const entryCountBuf = Buffer.alloc(4);
+  entryCountBuf.writeInt32LE(indexMeta.length, 0);
+  const seedBuf = Buffer.alloc(8);
+  seedBuf.writeBigUInt64LE(pathHashSeed, 0);
+  const flag1Buf = Buffer.alloc(4);
+  flag1Buf.writeInt32LE(1, 0);
+
+  const phiMetaBuf = Buffer.alloc(16);
+  phiMetaBuf.writeBigInt64LE(BigInt(phiOffset), 0);
+  phiMetaBuf.writeBigInt64LE(BigInt(phiSize), 8);
+
+  const fdiMetaBuf = Buffer.alloc(16);
+  fdiMetaBuf.writeBigInt64LE(BigInt(fdiOffset), 0);
+  fdiMetaBuf.writeBigInt64LE(BigInt(fdiSize), 8);
+
+  const encSizeBuf = Buffer.alloc(4);
+  encSizeBuf.writeInt32LE(encodedBuf.length, 0);
+
+  idxParts.push(
+    entryCountBuf,
+    seedBuf,
+    flag1Buf,
+    phiMetaBuf,
+    phiHash,
+    flag1Buf,
+    fdiMetaBuf,
+    fdiHash,
+    encSizeBuf,
+    encodedBuf,
+  );
+
+  const indexBuf = Buffer.concat(idxParts);
   const indexOffset = cursor;
   const indexSize = indexBuf.length;
   const indexHash = createHash('sha1').update(indexBuf).digest();
 
-  // FPakInfo v8: Guid(16) + bEncryptedIndex(1) + Magic(4) + Version(4) + IndexOffset(8) + IndexSize(8) + IndexHash(20) + bFrozen(1) + CompressionMethods(128) = 190 bytes
-  const footer = Buffer.alloc(190, 0);
-  footer.writeUInt8(0, 16); // bEncryptedIndex = 0
+  // FPakInfo v11 chuẩn: Guid(16) + bEncryptedIndex(1) + Magic(4) + Version(4) + IndexOffset(8) + IndexSize(8) + IndexHash(20) + CompressionMethods(160) = 221 bytes
+  const footer = Buffer.alloc(221, 0);
+  footer.writeUInt8(0, 16);
   footer.writeUInt32LE(PAK_MAGIC, 17);
-  footer.writeInt32LE(8, 21); // Version = 8
+  footer.writeInt32LE(11, 21);
   footer.writeBigInt64LE(BigInt(indexOffset), 25);
   footer.writeBigInt64LE(BigInt(indexSize), 33);
   indexHash.copy(footer, 41, 0, 20);
-  footer.writeUInt8(0, 61); // bFrozen = 0
 
-  return Buffer.concat([...payloadParts, indexBuf, footer]);
+  return Buffer.concat([...payloadParts, pathHashIndexBuf, fullDirBuf, indexBuf, footer]);
 }
 
 export async function findUnrealContentBaseDir(gamePath: string): Promise<string> {

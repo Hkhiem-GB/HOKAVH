@@ -308,7 +308,7 @@ declare global {
       }) => Promise<InstallPackageResult>;
       uninstallLocalizationPackage: (params: {
         gamePath: string;
-      }) => Promise<{ removedFilesCount: number; backupFolderPath?: string }>;
+      }) => Promise<{ removedFilesCount: number; backupFolderPath?: string; deletedBackup?: boolean }>;
       extractGameText: (params: {
         gamePath: string;
         engine: string;

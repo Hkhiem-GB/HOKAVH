@@ -178,6 +178,7 @@ function loadPersistedWorkspace(): PersistedWorkspace {
 function App() {
   const [initialState] = useState<PersistedWorkspace>(loadPersistedWorkspace);
   const [activePage, setActivePage] = useState('Tổng quan');
+  const [visitedPages, setVisitedPages] = useState<string[]>(['Tổng quan']);
   const [collapsed, setCollapsed] = useState(false);
   const [currentTime, setCurrentTime] = useState(() => new Date());
 
@@ -202,7 +203,7 @@ function App() {
   });
   const [settings, setSettings] = useState<AppSettings>(initialState.settings);
 
-  const [appVersion, setAppVersion] = useState('1.3.0');
+  const [appVersion, setAppVersion] = useState('1.3.1');
   const [updateCheck, setUpdateCheck] = useState<AppUpdateCheckResult | null>(null);
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
   const [isDownloadingUpdate, setIsDownloadingUpdate] = useState(false);
@@ -251,6 +252,7 @@ function App() {
       setPreselectedGameForProject('');
     }
     setActivePage(page);
+    setVisitedPages((prev) => (prev.includes(page) ? prev : [...prev, page]));
   };
 
   const refreshAIModels = useCallback(
@@ -1303,6 +1305,12 @@ function App() {
       gamePath: game.path,
     });
 
+    if (res.deletedBackup && res.backupFolderPath) {
+      setBackups((current) =>
+        current.filter((item) => item.backupFolderPath !== res.backupFolderPath),
+      );
+    }
+
     setGames((current) =>
       current.map((item) => (item.id === gameId ? { ...item, status: 'not-started' } : item)),
     );
@@ -1321,7 +1329,9 @@ function App() {
       ),
     );
 
-    return `Đã gỡ bản Việt hóa cho "${game.name}" (${res.removedFilesCount} tệp đã dọn/khôi phục).`;
+    return res.deletedBackup
+      ? `Đã gỡ bản Việt hóa cho "${game.name}" (${res.removedFilesCount} tệp đã dọn/khôi phục & đã tự động xóa bản sao lưu gốc tạm).`
+      : `Đã gỡ bản Việt hóa cho "${game.name}" (${res.removedFilesCount} tệp đã dọn/khôi phục).`;
   };
 
   const handleRestoreBackup = async (backupId: string): Promise<string> => {
@@ -1353,8 +1363,8 @@ function App() {
     setBackups((current) => current.filter((item) => item.id !== backupId));
   };
 
-  const renderPage = () => {
-    switch (activePage) {
+  const renderPageFor = (page: string) => {
+    switch (page) {
       case 'Tổng quan':
         return (
           <DashboardPage
@@ -1379,7 +1389,7 @@ function App() {
             onRemoveGame={handleRemoveGame}
             onCreateProjectForGame={(game) => {
               setPreselectedGameForProject(game.id);
-              setActivePage('Dự án Việt hóa');
+              navigateTo('Dự án Việt hóa');
             }}
           />
         );
@@ -1587,7 +1597,7 @@ function App() {
         </div>
       </aside>
 
-      <main className="main-area">
+      <div className="workspace-shell">
         <header className="topbar">
           <div className="breadcrumb">
             <span>HOKAVH</span>
@@ -1644,8 +1654,19 @@ function App() {
           </div>
         </header>
 
-        <div className="page-content">{renderPage()}</div>
-      </main>
+        <div className="tab-mains-host">
+          {visitedPages.map((page) => (
+            <main
+              key={page}
+              data-tab={page}
+              className="main-area"
+              hidden={activePage !== page}
+            >
+              <div className="page-content">{renderPageFor(page)}</div>
+            </main>
+          ))}
+        </div>
+      </div>
     </div>
   );
 }
