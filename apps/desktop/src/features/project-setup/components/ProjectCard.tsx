@@ -247,33 +247,37 @@ export default function ProjectCard({
           </div>
         </div>
 
-        <div className="project-workflow-steps" aria-label="Trạng thái từng bước">
-          {workflow.steps.map((step, index) => (
-            <div key={step.key} className={`project-workflow-step is-${step.state}`}>
-              <span className="project-workflow-step-index">
-                {step.state === 'done' ? '✓' : index + 1}
-              </span>
-              <div className="project-workflow-step-body">
-                <strong>{step.title}</strong>
-                <small>{step.statusText}</small>
-              </div>
+        {!workflow.isInstalled && (
+          <>
+            <div className="project-workflow-steps" aria-label="Trạng thái từng bước">
+              {workflow.steps.map((step, index) => (
+                <div key={step.key} className={`project-workflow-step is-${step.state}`}>
+                  <span className="project-workflow-step-index">
+                    {step.state === 'done' ? '✓' : index + 1}
+                  </span>
+                  <div className="project-workflow-step-body">
+                    <strong>{step.title}</strong>
+                    <small>{step.statusText}</small>
+                  </div>
+                </div>
+              ))}
             </div>
-          ))}
-        </div>
 
-        {project.pipelineNote && (
-          <div
-            className={`project-pipeline-note ${
-              project.pipelineStage === 'error'
-                ? 'is-warning'
-                : project.pipelineStage === 'done'
-                  ? 'is-success'
-                  : ''
-            }`}
-            title={project.pipelineNote}
-          >
-            {project.pipelineNote}
-          </div>
+            {project.pipelineNote && (
+              <div
+                className={`project-pipeline-note ${
+                  project.pipelineStage === 'error'
+                    ? 'is-warning'
+                    : project.pipelineStage === 'done'
+                      ? 'is-success'
+                      : ''
+                }`}
+                title={project.pipelineNote}
+              >
+                {project.pipelineNote}
+              </div>
+            )}
+          </>
         )}
 
         <div className="project-timing-bar">

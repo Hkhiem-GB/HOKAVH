@@ -215,31 +215,43 @@ export default function ProjectListPage({
       />
 
       <div className="project-stats-grid">
-        <Card className="project-stat-card">
-          <div className="project-stat-top">
-            <span>Tổng số dự án</span>
+        <Card className="project-stat-card" padding="sm">
+          <div className="project-stat-row">
             <span className="project-stat-icon">▤</span>
+            <div className="project-stat-copy">
+              <div className="project-stat-value-line">
+                <strong>{stats.total}</strong>
+                <span>Tổng số dự án</span>
+              </div>
+              <p>Tất cả dự án Việt hóa</p>
+            </div>
           </div>
-          <strong>{stats.total}</strong>
-          <p>Tất cả dự án Việt hóa</p>
         </Card>
 
-        <Card className="project-stat-card">
-          <div className="project-stat-top">
-            <span>Đang thực hiện</span>
+        <Card className="project-stat-card" padding="sm">
+          <div className="project-stat-row">
             <span className="project-stat-icon active">◷</span>
+            <div className="project-stat-copy">
+              <div className="project-stat-value-line">
+                <strong>{stats.inProgress}</strong>
+                <span>Đang thực hiện</span>
+              </div>
+              <p>Dự án đang được xử lý</p>
+            </div>
           </div>
-          <strong>{stats.inProgress}</strong>
-          <p>Dự án đang được dịch</p>
         </Card>
 
-        <Card className="project-stat-card">
-          <div className="project-stat-top">
-            <span>Đã hoàn thành</span>
+        <Card className="project-stat-card" padding="sm">
+          <div className="project-stat-row">
             <span className="project-stat-icon completed">✓</span>
+            <div className="project-stat-copy">
+              <div className="project-stat-value-line">
+                <strong>{stats.completed}</strong>
+                <span>Đã hoàn thành</span>
+              </div>
+              <p>Dự án đã cài Việt hóa</p>
+            </div>
           </div>
-          <strong>{stats.completed}</strong>
-          <p>Dự án đã hoàn tất</p>
         </Card>
       </div>
 
