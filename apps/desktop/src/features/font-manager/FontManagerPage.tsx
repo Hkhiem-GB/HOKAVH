@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Badge, Button, Card, PageHeader, Select } from '../../components/ui';
 import { ProjectBanner } from '../../components/ui/ProjectBanner';
 import type { FontApplyMode, FontConfig, LocalizationProject } from '../../types/workspace';
@@ -40,6 +40,30 @@ export default function FontManagerPage({
 }: FontManagerPageProps) {
   const activeProject = projects.find((project) => project.id === activeProjectId) ?? projects[0];
   const [savedToast, setSavedToast] = useState(false);
+  const [fontScan, setFontScan] = useState<{
+    path: string;
+    result: FontInspectionResult;
+  } | null>(null);
+
+  useEffect(() => {
+    const filePath = fontConfig.fontFilePath;
+    if (!filePath || !window.hokavh?.inspectFontFile) return;
+    let active = true;
+    window.hokavh
+      .inspectFontFile(filePath)
+      .then((res) => {
+        if (active) setFontScan({ path: filePath, result: res });
+      })
+      .catch(() => {
+        // Bỏ qua khi không đọc được qua IPC
+      });
+    return () => {
+      active = false;
+    };
+  }, [fontConfig.fontFilePath]);
+
+  const fontInspection =
+    fontConfig.fontFilePath && fontScan?.path === fontConfig.fontFilePath ? fontScan.result : null;
 
   const handleFontFilePick = async () => {
     const picked = await window.hokavh?.selectFontFile();
@@ -53,6 +77,7 @@ export default function FontManagerPage({
   };
 
   const handleClearFontFile = () => {
+    setFontScan(null);
     onChangeFontConfig({
       ...fontConfig,
       fontFileName: '',
@@ -64,6 +89,20 @@ export default function FontManagerPage({
     setSavedToast(true);
     window.setTimeout(() => setSavedToast(false), 2500);
   };
+
+  const isFullVietnamese = Boolean(fontInspection?.valid && fontInspection.missingChars.length === 0);
+
+  const fontBadgeVariant = fontInspection
+    ? isFullVietnamese
+      ? 'success'
+      : 'warning'
+    : 'success';
+
+  const fontBadgeLabel = fontInspection
+    ? fontInspection.valid
+      ? `Tiếng Việt: ${fontInspection.vietnameseSupported}/${fontInspection.vietnameseTotal} (${fontInspection.coveragePercent}%)`
+      : 'Tệp font lỗi'
+    : 'Đủ dấu UTF-8';
 
   return (
     <div className="workspace-page">
@@ -99,7 +138,7 @@ export default function FontManagerPage({
               <h3>1. Chọn phông chữ & Cách đưa vào game</h3>
               <p>Hỗ trợ tệp .ttf / .otf có dấu tiếng Việt (ví dụ Roboto, Noto Sans, Be Vietnam Pro).</p>
             </div>
-            <Badge variant="success">Đủ dấu UTF-8</Badge>
+            <Badge variant={fontBadgeVariant}>{fontBadgeLabel}</Badge>
           </div>
 
           <div className="workspace-form-grid">
@@ -136,6 +175,29 @@ export default function FontManagerPage({
                   </Button>
                 )}
               </div>
+              {fontInspection && (
+                <div
+                  className={`workspace-notice ${isFullVietnamese ? 'success' : 'warning'}`}
+                  style={{ marginTop: 10 }}
+                >
+                  <div>
+                    <strong>{fontConfig.fontFileName || 'Tệp phông chữ'}</strong> (
+                    {fontInspection.format.toUpperCase()}):{' '}
+                    {fontInspection.valid
+                      ? `Hỗ trợ ${fontInspection.vietnameseSupported}/${fontInspection.vietnameseTotal} glyph tiếng Việt có dấu (${fontInspection.coveragePercent}%).`
+                      : fontInspection.error || 'Tệp font không hợp lệ.'}
+                  </div>
+                  {fontInspection.missingChars.length > 0 && (
+                    <div style={{ marginTop: 6, fontSize: 12 }}>
+                      Ký tự còn thiếu ({fontInspection.missingChars.length}):{' '}
+                      <span className="workspace-code">
+                        {fontInspection.missingChars.slice(0, 24).join(' ')}
+                        {fontInspection.missingChars.length > 24 ? ' …' : ''}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="workspace-field full">

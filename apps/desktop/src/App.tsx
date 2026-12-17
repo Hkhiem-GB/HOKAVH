@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import './App.css';
 import './styles/workspace-pages.css';
 import { Badge, Button, Card, PageHeader } from './components/ui';
+import { ENGINE_CAPABILITIES } from './data/engine-capabilities';
 import { TRANSLATION_STYLES } from './data/translation-styles';
 import {
   buildTranslationPlan,
@@ -201,7 +202,7 @@ function App() {
   });
   const [settings, setSettings] = useState<AppSettings>(initialState.settings);
 
-  const [appVersion, setAppVersion] = useState('1.2.5');
+  const [appVersion, setAppVersion] = useState('1.3.0');
   const [updateCheck, setUpdateCheck] = useState<AppUpdateCheckResult | null>(null);
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
   const [isDownloadingUpdate, setIsDownloadingUpdate] = useState(false);
@@ -1768,39 +1769,29 @@ function DashboardPage({
         <Card className="panel">
           <div className="panel-heading">
             <div>
-              <h2>Truy cập nhanh</h2>
-              <p>Các bước thường dùng trong quy trình Việt hóa</p>
+              <h2>Năng lực & Giới hạn Engine</h2>
+              <p>Phạm vi trích xuất, cách vá an toàn và giới hạn kỹ thuật của từng adapter</p>
             </div>
           </div>
 
-          <div className="quick-links">
-            <QuickLink
-              icon="▣"
-              title="Thư viện game"
-              description="Thêm game Steam, Epic, Xbox và nhận diện engine"
-              onClick={() => onNavigate('Thư viện game')}
-            />
-
-            <QuickLink
-              icon="✎"
-              title="Trình biên tập bản dịch"
-              description="Biên tập lời thoại theo phong cách ngôn ngữ đã chọn"
-              onClick={() => onNavigate('Trình biên tập bản dịch')}
-            />
-
-            <QuickLink
-              icon="≡"
-              title="Bảng thuật ngữ"
-              description="Cố định tên nhân vật, kỹ năng và cách xưng hô"
-              onClick={() => onNavigate('Bảng thuật ngữ')}
-            />
-
-            <QuickLink
-              icon="⇧"
-              title="Cài đặt bản Việt hóa"
-              description="Cài bản dịch an toàn kèm sao lưu tệp gốc"
-              onClick={() => onNavigate('Cài đặt bản Việt hóa')}
-            />
+          <div className="capability-list">
+            {ENGINE_CAPABILITIES.map((cap) => (
+              <div key={cap.id} className="capability-item">
+                <div className="capability-item-head">
+                  <strong>{cap.engine}</strong>
+                  <Badge variant={cap.badgeVariant}>{cap.supportLabel}</Badge>
+                </div>
+                <div className="capability-item-formats">
+                  <strong>Hỗ trợ:</strong> {cap.supportedFormats.join(' · ')}
+                </div>
+                <div className="capability-item-limit">
+                  <strong>Cách vá:</strong> {cap.patchMode}
+                </div>
+                <div className="capability-item-limit">
+                  <strong>Giới hạn:</strong> {cap.limitations}
+                </div>
+              </div>
+            ))}
           </div>
         </Card>
       </div>
@@ -1834,31 +1825,6 @@ function StatCard({
       <strong>{value}</strong>
       <p>{description}</p>
     </Card>
-  );
-}
-
-function QuickLink({
-  icon,
-  title,
-  description,
-  onClick,
-}: {
-  icon: string;
-  title: string;
-  description: string;
-  onClick: () => void;
-}) {
-  return (
-    <button type="button" className="quick-link" onClick={onClick}>
-      <span className="quick-link-icon">{icon}</span>
-
-      <span className="quick-link-text">
-        <strong>{title}</strong>
-        <small>{description}</small>
-      </span>
-
-      <span className="quick-link-arrow">→</span>
-    </button>
   );
 }
 

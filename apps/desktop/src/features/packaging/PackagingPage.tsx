@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Badge, Button, Card, PageHeader, Select } from '../../components/ui';
 import { ProjectBanner } from '../../components/ui/ProjectBanner';
+import { validateProjectEntries } from '../../utils/translation-validator';
 import type {
   AppSettings,
   BuiltPackageRecord,
@@ -64,11 +65,34 @@ export default function PackagingPage({
   const [exportedZipResult, setExportedZipResult] = useState<ShareZipExportResult | null>(null);
   const [buildError, setBuildError] = useState('');
   const [latestBuilt, setLatestBuilt] = useState<BuiltPackageRecord | null>(null);
+  const [fontScan, setFontScan] = useState<{
+    path: string;
+    result: FontInspectionResult;
+  } | null>(null);
 
   const activeGamePath = activeProject?.game.path ?? '';
   const liveAntiCheat =
     antiCheatScan?.path === activeGamePath ? antiCheatScan.result : activeProject?.game.antiCheat;
   const antiCheatBlocked = Boolean(liveAntiCheat?.detected);
+  const fontInspection =
+    fontConfig.fontFilePath && fontScan?.path === fontConfig.fontFilePath ? fontScan.result : null;
+
+  useEffect(() => {
+    const filePath = fontConfig.fontFilePath;
+    if (!filePath || !window.hokavh?.inspectFontFile) return;
+    let active = true;
+    window.hokavh
+      .inspectFontFile(filePath)
+      .then((res) => {
+        if (active) setFontScan({ path: filePath, result: res });
+      })
+      .catch(() => {
+        // Bỏ qua khi không đọc được qua IPC
+      });
+    return () => {
+      active = false;
+    };
+  }, [fontConfig.fontFilePath]);
 
   useEffect(() => {
     let active = true;
@@ -110,13 +134,10 @@ export default function PackagingPage({
     [entries, activeProject],
   );
 
-  const missingTokenCount = useMemo(() => {
-    return projectEntries.filter((entry) => {
-      if (!entry.target.trim()) return false;
-      const tokens = entry.source.match(/\{[^}]+\}|%[sd]|\\n/g) ?? [];
-      return tokens.some((token) => !entry.target.includes(token));
-    }).length;
-  }, [projectEntries]);
+  const validationSummary = useMemo(
+    () => validateProjectEntries(projectEntries),
+    [projectEntries],
+  );
 
   const translatedCount = projectEntries.filter(
     (entry) => entry.status !== 'skipped' && entry.target.trim().length > 0,
@@ -137,18 +158,36 @@ export default function PackagingPage({
         activeProject.status === 'completed'),
   );
 
+  const markupAndEncodingErrors =
+    validationSummary.markupIssues.length +
+    validationSummary.escapeIssues.length +
+    validationSummary.bracketIssues.length +
+    validationSummary.encodingIssues.length;
+
   const checkItems: Array<{
     title: string;
     detail: string;
     status: CheckStatus;
   }> = [
     {
-      title: 'Kiểm tra mã biến & xuống dòng ({name}, %s, \\n)',
+      title: 'Kiểm tra mã biến & Placeholder ({name}, %s, [0])',
       detail:
-        missingTokenCount === 0
-          ? 'Không phát hiện câu dịch nào bị thiếu mã định dạng.'
-          : `Có ${missingTokenCount} câu đang thiếu mã giữ chỗ so với câu gốc.`,
-      status: !hasChecked ? 'pending' : missingTokenCount === 0 ? 'passed' : 'warning',
+        validationSummary.placeholderIssues.length === 0
+          ? `Đã rà soát ${validationSummary.totalChecked} câu dịch — giữ nguyên toàn bộ placeholder.`
+          : `Phát hiện ${validationSummary.placeholderIssues.length} lỗi placeholder so với câu gốc.`,
+      status: !hasChecked
+        ? 'pending'
+        : validationSummary.placeholderIssues.length === 0
+          ? 'passed'
+          : 'warning',
+    },
+    {
+      title: 'Kiểm tra Markup (<color>, [b]), Escape (\\n) & Encoding',
+      detail:
+        markupAndEncodingErrors === 0
+          ? 'Thẻ định dạng, ký tự xuống dòng, đóng mở ngoặc và mã hóa UTF-8 đều hợp lệ.'
+          : `Phát hiện ${markupAndEncodingErrors} vấn đề (Markup: ${validationSummary.markupIssues.length}, Escape: ${validationSummary.escapeIssues.length}, Ngoặc: ${validationSummary.bracketIssues.length}, Lỗi ký tự: ${validationSummary.encodingIssues.length}).`,
+      status: !hasChecked ? 'pending' : markupAndEncodingErrors === 0 ? 'passed' : 'warning',
     },
     {
       title: 'Kiểm tra tiến độ câu đã dịch',
@@ -165,17 +204,25 @@ export default function PackagingPage({
           : 'warning',
     },
     {
-      title: 'Kiểm tra phông chữ tiếng Việt',
-      detail: fontConfig.fontFilePath
-        ? `Sẽ đóng gói kèm tệp font "${fontConfig.fontFileName}".`
-        : fontConfig.includeFullVietnamese
-          ? `Đang bật đủ bộ ký tự tiếng Việt (chưa gắn tệp .ttf/.otf riêng).`
-          : 'Chưa bật nạp đủ 134 ký tự tiếng Việt trong Quản lý phông chữ.',
+      title: 'Kiểm tra phông chữ tiếng Việt (.ttf / .otf)',
+      detail: fontInspection
+        ? fontInspection.valid
+          ? `Font "${fontConfig.fontFileName}" (${fontInspection.format.toUpperCase()}) hỗ trợ ${fontInspection.vietnameseSupported}/${fontInspection.vietnameseTotal} ký tự tiếng Việt (${fontInspection.coveragePercent}%).`
+          : `Font "${fontConfig.fontFileName}" không hợp lệ: ${fontInspection.error ?? 'lỗi đọc bảng cmap'}.`
+        : fontConfig.fontFilePath
+          ? `Sẽ đóng gói kèm tệp font "${fontConfig.fontFileName}".`
+          : fontConfig.includeFullVietnamese
+            ? `Đang bật đủ bộ ký tự tiếng Việt (chưa gắn tệp .ttf/.otf riêng).`
+            : 'Chưa bật nạp đủ 134 ký tự tiếng Việt trong Quản lý phông chữ.',
       status: !hasChecked
         ? 'pending'
-        : fontConfig.fontFilePath || fontConfig.includeFullVietnamese
-          ? 'passed'
-          : 'warning',
+        : fontInspection
+          ? fontInspection.valid && fontInspection.missingChars.length === 0
+            ? 'passed'
+            : 'warning'
+          : fontConfig.fontFilePath || fontConfig.includeFullVietnamese
+            ? 'passed'
+            : 'warning',
     },
     {
       title: 'Quét Anti-Cheat & An toàn Multiplayer',

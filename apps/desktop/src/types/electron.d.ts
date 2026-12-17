@@ -12,7 +12,17 @@ declare global {
   type GameDetectionResult = {
     path: string;
     name: string;
-    engine: 'Ren’Py' | 'RPG Maker' | 'Godot' | 'Unity' | 'Unreal Engine' | 'Khác';
+    engine:
+      | 'Ren’Py'
+      | 'RPG Maker'
+      | 'Godot'
+      | 'Unity'
+      | 'Unreal Engine'
+      | 'NW.js / Construct'
+      | 'Electron / HTML5'
+      | 'LÖVE2D'
+      | 'TyranoBuilder'
+      | 'Khác';
     version: string;
     detected: boolean;
     confidence: 'high' | 'medium' | 'low';
@@ -69,6 +79,33 @@ declare global {
     gemini: AIProviderDiscovery;
   };
 
+  type ExtractParserConfig = {
+    encodingOverride?: 'auto' | 'utf-8' | 'utf-8-bom' | 'utf-16le' | 'utf-16be' | 'shift-jis' | 'windows-1252';
+    customExtensions?: string[];
+    customJsonKeys?: string[];
+    customRegex?: string;
+    includeImagesWithText?: boolean;
+    includeSubtitles?: boolean;
+  };
+
+  type ExtractionFileReport = {
+    file: string;
+    format: string;
+    status: 'ok' | 'skipped' | 'error';
+    extractedCount: number;
+    message?: string;
+  };
+
+  type FontInspectionResult = {
+    valid: boolean;
+    format: 'ttf' | 'otf' | 'unknown';
+    vietnameseSupported: number;
+    vietnameseTotal: number;
+    coveragePercent: number;
+    missingChars: string[];
+    error?: string;
+  };
+
   type ExtractGameTextResponse = {
     entries: Array<{
       id: string;
@@ -78,6 +115,16 @@ declare global {
     }>;
     scannedFiles: string[];
     note: string;
+    cancelled?: boolean;
+    fileReports?: ExtractionFileReport[];
+    analysis?: {
+      totalFiles: number;
+      totalBytes: number;
+      cacheHits: number;
+      durationMs: number;
+      categoryCounts: Record<'text' | 'image' | 'audio' | 'font' | 'archive' | 'binary' | 'other', number>;
+      encodingCounts: Record<string, number>;
+    };
   };
 
   type RealBackupResult = {
@@ -272,7 +319,11 @@ declare global {
           systemNotes: boolean;
         };
         skipEmptyOrNumeric: boolean;
+        parserConfig?: ExtractParserConfig;
+        requestId?: string;
       }) => Promise<ExtractGameTextResponse>;
+      cancelGameExtraction: (requestId?: string) => Promise<{ cancelled: boolean }>;
+      inspectFontFile: (fontPath: string) => Promise<FontInspectionResult>;
       createGameBackup: (params: {
         gameName: string;
         gamePath: string;

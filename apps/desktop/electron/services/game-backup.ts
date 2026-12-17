@@ -137,6 +137,73 @@ export async function createGameBackup(params: {
   };
 }
 
+/**
+ * Sao lưu chính xác danh sách tệp sẽ bị thay thế (mode === 'replace') trước khi cài đặt,
+ * bất kể phần mở rộng hoặc dung lượng (không bị bỏ sót .pak/.assets/.pck/.nw/.png).
+ */
+export async function backupExactFiles(params: {
+  gameName: string;
+  gamePath: string;
+  relativeFiles: string[];
+  backupsDir: string;
+}): Promise<RealBackupResult> {
+  if (!existsSync(params.gamePath)) {
+    throw new Error('Thư mục cài đặt game không tồn tại trên máy.');
+  }
+
+  const backupsRoot = resolveBackupsRoot(params.backupsDir);
+  const safeName =
+    params.gameName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/gi, '-')
+      .replace(/^-|-$/g, '') || basename(params.gamePath);
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const backupFolderPath = join(backupsRoot, `${safeName}-${stamp}`);
+
+  await mkdir(backupFolderPath, { recursive: true });
+
+  const uniqueRel = Array.from(
+    new Set(params.relativeFiles.map((f) => f.replace(/\\/g, '/').replace(/^\/+/, ''))),
+  );
+  const manifestFiles: Array<{ relativePath: string }> = [];
+  let totalBytes = 0;
+
+  for (const rel of uniqueRel) {
+    if (!rel) continue;
+    const src = join(params.gamePath, rel);
+    if (!existsSync(src)) continue;
+    try {
+      const info = await stat(src);
+      if (!info.isFile()) continue;
+      const dest = join(backupFolderPath, 'files', rel);
+      await mkdir(dirname(dest), { recursive: true });
+      await copyFile(src, dest);
+      manifestFiles.push({ relativePath: rel });
+      totalBytes += info.size;
+    } catch {
+      continue;
+    }
+  }
+
+  const manifest: BackupManifest = {
+    gameName: params.gameName,
+    gamePath: params.gamePath,
+    createdAt: new Date().toISOString(),
+    files: manifestFiles,
+  };
+
+  await writeFile(join(backupFolderPath, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
+
+  return {
+    backupFolderPath,
+    copiedFilesCount: manifestFiles.length,
+    sizeLabel:
+      manifestFiles.length > 0
+        ? `${manifestFiles.length} tệp gốc được thay thế (${formatBytes(totalBytes)})`
+        : 'Điểm khôi phục chế độ thêm mới (không ghi đè tệp gốc)',
+  };
+}
+
 export async function restoreGameBackup(params: {
   backupFolderPath: string;
 }): Promise<{ restoredFilesCount: number }> {

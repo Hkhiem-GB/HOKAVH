@@ -5,7 +5,17 @@ import { inflateRawSync } from 'node:zlib';
 import { scanAntiCheat } from './anti-cheat';
 import type { AntiCheatScanResult } from './anti-cheat';
 
-export type GameEngine = 'Ren’Py' | 'RPG Maker' | 'Godot' | 'Unity' | 'Unreal Engine' | 'Khác';
+export type GameEngine =
+  | 'Ren’Py'
+  | 'RPG Maker'
+  | 'Godot'
+  | 'Unity'
+  | 'Unreal Engine'
+  | 'NW.js / Construct'
+  | 'Electron / HTML5'
+  | 'LÖVE2D'
+  | 'TyranoBuilder'
+  | 'Khác';
 
 export type GameDetectionResult = {
   path: string;
@@ -1018,6 +1028,14 @@ async function detectRpgMaker(
   if (gameIni) {
     const content = await readTextFile(join(rootPath, gameIni.name));
     const title = extractQuotedValue(content, /^\s*Title\s*=\s*(.+)$/im);
+    const rgssArchive = entries.find(
+      (entry) => entry.isFile && /\.(rgssad|rgss2a|rgss3a)$/i.test(entry.name),
+    );
+    const rtp = extractQuotedValue(content, /^\s*RTP\s*=\s*(.+)$/im);
+    const legacyHint =
+      rgssArchive || /rgss/i.test(rtp)
+        ? `Phát hiện RPG Maker XP/VX/VX Ace${rgssArchive ? ` (${rgssArchive.name})` : ''}.`
+        : 'Phát hiện file Game.ini.';
 
     return {
       path: rootPath,
@@ -1028,13 +1046,27 @@ async function detectRpgMaker(
       detected: true,
       confidence: title ? 'high' : 'medium',
       notes: [
-        'Phát hiện file Game.ini.',
+        legacyHint,
         title ? 'Đã đọc tên game từ Game.ini.' : 'Chưa tìm thấy tên game trong Game.ini.',
       ],
     };
   }
 
   return null;
+}
+
+async function hasMagicPrefix(filePath: string, magicAscii: string): Promise<boolean> {
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    handle = await open(filePath, 'r');
+    const buf = Buffer.alloc(magicAscii.length);
+    const { bytesRead } = await handle.read(buf, 0, magicAscii.length, 0);
+    return bytesRead === magicAscii.length && buf.toString('ascii') === magicAscii;
+  } catch {
+    return false;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
 }
 
 async function detectGodot(
@@ -1044,11 +1076,21 @@ async function detectGodot(
   const projectFile = entries.find(
     (entry) => entry.isFile && entry.name.toLowerCase() === 'project.godot',
   );
-  const pckFile = entries.find(
+  let pckFile = entries.find(
     (entry) => entry.isFile && extname(entry.name).toLowerCase() === '.pck',
   );
+  if (!pckFile) {
+    for (const entry of entries) {
+      if (!entry.isFile || extname(entry.name).toLowerCase() !== '.dat') continue;
+      if (await hasMagicPrefix(join(rootPath, entry.name), 'GDPC')) {
+        pckFile = entry;
+        break;
+      }
+    }
+  }
 
   if (!projectFile && !pckFile) return null;
+  const pckValid = pckFile ? await hasMagicPrefix(join(rootPath, pckFile.name), 'GDPC') : false;
 
   const projectContent = projectFile ? await readTextFile(join(rootPath, projectFile.name)) : '';
   const name = extractQuotedValue(projectContent, /^\s*config\/name\s*=\s*"([^"]+)"/m);
@@ -1058,14 +1100,16 @@ async function detectGodot(
 
   return {
     path: rootPath,
-    name: name || (pckFile ? cleanName(basename(pckFile.name, '.pck')) : ''),
+    name: name || (pckFile ? cleanName(basename(pckFile.name, extname(pckFile.name))) : ''),
     engine: 'Godot',
     imageDataUrl: null,
     version,
     detected: true,
-    confidence: name ? 'high' : 'medium',
+    confidence: name || pckValid ? 'high' : 'medium',
     notes: [
-      projectFile ? 'Phát hiện file project.godot.' : 'Phát hiện tệp dữ liệu .pck của Godot.',
+      projectFile
+        ? 'Phát hiện file project.godot.'
+        : `Phát hiện gói Godot (${pckFile?.name}${pckValid ? ' · chữ ký GDPC' : ''}).`,
       ...(name ? ['Đã đọc tên game từ project.godot.'] : []),
       ...(version ? [`Đọc được phiên bản ${version} từ project.godot.`] : []),
     ],
@@ -1222,6 +1266,118 @@ async function hasUnrealPaks(rootPath: string): Promise<boolean> {
     const ext = extname(entry.name).toLowerCase();
     return ext === '.pak' || ext === '.utoc' || ext === '.ucas';
   });
+}
+
+async function detectTyranoBuilder(
+  rootPath: string,
+  entries: DirectoryEntry[],
+): Promise<GameDetectionResult | null> {
+  const hasTyranoDir = entries.some(
+    (entry) => entry.isDirectory && entry.name.toLowerCase() === 'tyrano',
+  );
+  const hasScenarioDir = existsSync(join(rootPath, 'data', 'scenario'));
+  if (!hasTyranoDir && !hasScenarioDir) return null;
+
+  return {
+    path: rootPath,
+    name: '',
+    engine: 'TyranoBuilder',
+    imageDataUrl: null,
+    version: '',
+    detected: true,
+    confidence: hasTyranoDir ? 'high' : 'medium',
+    notes: ['Phát hiện cấu trúc TyranoBuilder (tyrano/ · data/scenario/).'],
+  };
+}
+
+async function detectNwjsConstruct(
+  rootPath: string,
+  entries: DirectoryEntry[],
+): Promise<GameDetectionResult | null> {
+  const hasPackageNw = entries.some(
+    (entry) => entry.isFile && entry.name.toLowerCase() === 'package.nw',
+  );
+  const hasConstructJs = entries.some(
+    (entry) =>
+      entry.isFile &&
+      /^(?:c2runtime|c3runtime)\.js$/i.test(entry.name),
+  );
+  const hasNwDll = entries.some(
+    (entry) => entry.isFile && entry.name.toLowerCase() === 'nw.dll',
+  );
+  if (!hasPackageNw && !hasConstructJs && !hasNwDll) return null;
+
+  return {
+    path: rootPath,
+    name: '',
+    engine: 'NW.js / Construct',
+    imageDataUrl: null,
+    version: '',
+    detected: true,
+    confidence: hasPackageNw || hasConstructJs ? 'high' : 'medium',
+    notes: [
+      hasPackageNw
+        ? 'Phát hiện gói package.nw (NW.js / Construct).'
+        : 'Phát hiện runtime NW.js / Construct.',
+    ],
+  };
+}
+
+async function detectLove2d(
+  rootPath: string,
+  entries: DirectoryEntry[],
+): Promise<GameDetectionResult | null> {
+  const loveFile = entries.find(
+    (entry) => entry.isFile && extname(entry.name).toLowerCase() === '.love',
+  );
+  const hasLoveDll = entries.some(
+    (entry) => entry.isFile && entry.name.toLowerCase() === 'love.dll',
+  );
+  if (!loveFile && !hasLoveDll) return null;
+
+  return {
+    path: rootPath,
+    name: loveFile ? cleanName(basename(loveFile.name, '.love')) : '',
+    engine: 'LÖVE2D',
+    imageDataUrl: null,
+    version: '',
+    detected: true,
+    confidence: loveFile ? 'high' : 'medium',
+    notes: [
+      loveFile ? `Phát hiện gói LÖVE2D (${loveFile.name}).` : 'Phát hiện thư viện love.dll (LÖVE2D).',
+    ],
+  };
+}
+
+async function detectElectronHtml5(
+  rootPath: string,
+  entries: DirectoryEntry[],
+): Promise<GameDetectionResult | null> {
+  const hasAsar = existsSync(join(rootPath, 'resources', 'app.asar'));
+  const hasResourcesApp = existsSync(join(rootPath, 'resources', 'app'));
+  const hasIndexHtml = entries.some(
+    (entry) => entry.isFile && entry.name.toLowerCase() === 'index.html',
+  );
+  const hasPackageJson = entries.some(
+    (entry) => entry.isFile && entry.name.toLowerCase() === 'package.json',
+  );
+
+  if (!hasAsar && !hasResourcesApp && !(hasIndexHtml && hasPackageJson)) return null;
+
+  return {
+    path: rootPath,
+    name: '',
+    engine: 'Electron / HTML5',
+    imageDataUrl: null,
+    version: '',
+    detected: true,
+    confidence: hasAsar || hasResourcesApp ? 'high' : 'medium',
+    notes: [
+      hasAsar
+        ? 'Phát hiện cấu trúc Electron (resources/app.asar).'
+        : 'Phát hiện game web/desktop HTML5 + package.json.',
+    ],
+  };
 }
 
 async function findLocalDiskImage(
@@ -1389,6 +1545,10 @@ export async function detectGame(
       () => detectGodot(targetPath, targetEntries),
       () => detectUnity(targetPath, targetEntries),
       () => detectUnreal(targetPath, targetEntries),
+      () => detectTyranoBuilder(targetPath, targetEntries),
+      () => detectNwjsConstruct(targetPath, targetEntries),
+      () => detectLove2d(targetPath, targetEntries),
+      () => detectElectronHtml5(targetPath, targetEntries),
     ];
 
     for (const detector of detectors) {

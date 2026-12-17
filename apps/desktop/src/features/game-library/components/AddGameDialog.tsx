@@ -29,7 +29,18 @@ const initialForm: FormData = {
   status: 'not-started',
 };
 
-const engineOptions = ['Ren’Py', 'RPG Maker', 'Godot', 'Unity', 'Unreal Engine', 'Khác'];
+const engineOptions = [
+  'Ren’Py',
+  'RPG Maker',
+  'Godot',
+  'Unity',
+  'Unreal Engine',
+  'NW.js / Construct',
+  'Electron / HTML5',
+  'LÖVE2D',
+  'TyranoBuilder',
+  'Khác',
+];
 const platformOptions: GamePlatform[] = [
   'Steam',
   'Epic Games',

@@ -11,7 +11,17 @@ export type AntiCheatScanResult = {
 export type GameDetectionResult = {
   path: string;
   name: string;
-  engine: 'Ren’Py' | 'RPG Maker' | 'Godot' | 'Unity' | 'Unreal Engine' | 'Khác';
+  engine:
+    | 'Ren’Py'
+    | 'RPG Maker'
+    | 'Godot'
+    | 'Unity'
+    | 'Unreal Engine'
+    | 'NW.js / Construct'
+    | 'Electron / HTML5'
+    | 'LÖVE2D'
+    | 'TyranoBuilder'
+    | 'Khác';
   version: string;
   detected: boolean;
   confidence: 'high' | 'medium' | 'low';
@@ -112,7 +122,14 @@ const hokavhAPI = {
       systemNotes: boolean;
     };
     skipEmptyOrNumeric: boolean;
+    parserConfig?: unknown;
+    requestId?: string;
   }) => ipcRenderer.invoke('game:extract-text', params),
+
+  cancelGameExtraction: (requestId?: string): Promise<{ cancelled: boolean }> =>
+    ipcRenderer.invoke('game:cancel-extract', requestId),
+
+  inspectFontFile: (fontPath: string) => ipcRenderer.invoke('font:inspect-file', fontPath),
 
   createGameBackup: (params: { gameName: string; gamePath: string; backupsDir: string }) =>
     ipcRenderer.invoke('backup:create', params),

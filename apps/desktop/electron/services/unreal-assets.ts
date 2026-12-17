@@ -50,7 +50,10 @@ export type PakScanResult = {
 
 class BufReader {
   offset = 0;
-  constructor(public readonly buf: Buffer) {}
+  readonly buf: Buffer;
+  constructor(buf: Buffer) {
+    this.buf = buf;
+  }
 
   remaining(): number {
     return this.buf.length - this.offset;

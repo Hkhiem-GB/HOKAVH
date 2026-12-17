@@ -10,8 +10,9 @@ import {
 } from '../services/app-updater';
 import { createGameBackup, restoreGameBackup } from '../services/game-backup';
 import { detectGame } from '../services/game-detection';
+import { inspectFontFile } from '../services/font-inspector';
 import { extractGameText } from '../services/game-extraction';
-import type { ExtractScopeInput } from '../services/game-extraction';
+import type { ExtractParserConfig, ExtractScopeInput } from '../services/game-extraction';
 import {
   buildLocalizationPackage,
   getOverlayDllStatus,
@@ -178,6 +179,8 @@ export function registerGameHandlers(getMainWindow: () => BrowserWindow | null):
     };
   });
 
+  const activeExtractControllers = new Map<string, AbortController>();
+
   ipcMain.handle(
     'game:extract-text',
     async (
@@ -187,8 +190,44 @@ export function registerGameHandlers(getMainWindow: () => BrowserWindow | null):
         engine: string;
         scope: ExtractScopeInput;
         skipEmptyOrNumeric: boolean;
+        parserConfig?: ExtractParserConfig;
+        requestId?: string;
       },
-    ) => extractGameText(params),
+    ) => {
+      const reqId = params.requestId || 'default';
+      activeExtractControllers.get(reqId)?.abort();
+      const controller = new AbortController();
+      activeExtractControllers.set(reqId, controller);
+      try {
+        return await extractGameText({
+          ...params,
+          signal: controller.signal,
+        });
+      } finally {
+        if (activeExtractControllers.get(reqId) === controller) {
+          activeExtractControllers.delete(reqId);
+        }
+      }
+    },
+  );
+
+  ipcMain.handle('game:cancel-extract', (_event, requestId?: string) => {
+    const key = requestId || 'default';
+    const controller = activeExtractControllers.get(key);
+    if (controller) {
+      controller.abort();
+      return { cancelled: true };
+    }
+    let cancelledAny = false;
+    for (const c of activeExtractControllers.values()) {
+      c.abort();
+      cancelledAny = true;
+    }
+    return { cancelled: cancelledAny };
+  });
+
+  ipcMain.handle('font:inspect-file', async (_event, fontPath: string) =>
+    inspectFontFile(fontPath),
   );
 
   ipcMain.handle('package:build', async (_event, input: BuildPackageInput) =>

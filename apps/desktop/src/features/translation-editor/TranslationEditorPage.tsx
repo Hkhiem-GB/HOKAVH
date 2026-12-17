@@ -6,6 +6,7 @@ import {
   buildTranslationPlan,
   chunkTranslationEntries,
 } from '../../utils/translation-memory';
+import { validateTranslationEntry } from '../../utils/translation-validator';
 import type {
   AIProvider,
   AppSettings,
@@ -49,12 +50,6 @@ const statusLabel: Record<
   'needs-review': { label: 'Cần xem lại', variant: 'warning' },
   skipped: { label: 'Đã bỏ qua', variant: 'info' },
 };
-
-function findMissingTokens(source: string, target: string): string[] {
-  if (!target.trim()) return [];
-  const tokens = source.match(/\{[^}]+\}|%[sd]|\\n/g) ?? [];
-  return tokens.filter((token) => !target.includes(token));
-}
 
 export default function TranslationEditorPage({
   projects,
@@ -590,7 +585,7 @@ export default function TranslationEditorPage({
               <div className="editor-entry-list">
                 {pagedEntries.map((entry) => {
                 const badge = statusLabel[entry.status];
-                const missingTokens = findMissingTokens(entry.source, entry.target);
+                const validationIssues = validateTranslationEntry(entry);
                 const matchedGlossary = glossaryTerms.filter(
                   (term) =>
                     (term.scope === 'shared' || term.scope === activeProject.id) &&
@@ -648,10 +643,10 @@ export default function TranslationEditorPage({
                       </div>
                     )}
 
-                    {missingTokens.length > 0 && (
+                    {validationIssues.length > 0 && (
                       <div className="workspace-notice warning">
-                        Lưu ý: Bản dịch đang thiếu mã giữ chỗ từ câu gốc ({missingTokens.join(', ')}
-                        ). Hãy giữ nguyên mã này để game không bị lỗi hiển thị.
+                        Cảnh báo cấu trúc ({validationIssues.length}):{' '}
+                        {validationIssues.map((issue) => issue.detail).join(' · ')}
                       </div>
                     )}
 

@@ -1,0 +1,727 @@
+import { open } from 'node:fs/promises';
+import { inflateSync } from 'node:zlib';
+
+// ============================================================================
+// 1. LZ4 Block Decompressor (Pure TypeScript, dùng cho UnityFS AssetBundle)
+// ============================================================================
+export function decompressLz4Block(src: Buffer, uncompressedSize: number): Buffer {
+  const dst = Buffer.alloc(uncompressedSize);
+  let sOff = 0;
+  let dOff = 0;
+
+  while (sOff < src.length) {
+    const token = src[sOff++]!;
+    let literalLen = token >> 4;
+    if (literalLen === 15) {
+      while (sOff < src.length) {
+        const extra = src[sOff++]!;
+        literalLen += extra;
+        if (extra !== 255) break;
+      }
+    }
+
+    if (literalLen > 0) {
+      if (sOff + literalLen > src.length || dOff + literalLen > dst.length) {
+        throw new Error('LZ4 literal out of bounds');
+      }
+      src.copy(dst, dOff, sOff, sOff + literalLen);
+      sOff += literalLen;
+      dOff += literalLen;
+    }
+
+    if (sOff >= src.length) break;
+    if (sOff + 2 > src.length) throw new Error('LZ4 match offset truncated');
+
+    const matchOffset = src.readUInt16LE(sOff);
+    sOff += 2;
+    if (matchOffset === 0 || matchOffset > dOff) {
+      throw new Error('LZ4 invalid match offset');
+    }
+
+    let matchLen = (token & 0x0f) + 4;
+    if ((token & 0x0f) === 15) {
+      while (sOff < src.length) {
+        const extra = src[sOff++]!;
+        matchLen += extra;
+        if (extra !== 255) break;
+      }
+    }
+
+    if (dOff + matchLen > dst.length) {
+      throw new Error('LZ4 match out of bounds');
+    }
+
+    // Copy byte-by-byte để hỗ trợ overlapping match (matchOffset < matchLen)
+    let copySrc = dOff - matchOffset;
+    for (let i = 0; i < matchLen; i += 1) {
+      dst[dOff++] = dst[copySrc++]!;
+    }
+  }
+
+  return dOff === uncompressedSize ? dst : dst.subarray(0, dOff);
+}
+
+// ============================================================================
+// 2. UnityFS AssetBundle Reader (Uncompressed / LZ4 / LZ4HC)
+// ============================================================================
+export function extractUnityFsSerializedBlobs(buf: Buffer): Array<{ name: string; data: Buffer }> {
+  if (buf.length < 32 || buf.subarray(0, 7).toString('ascii') !== 'UnityFS') {
+    return [];
+  }
+
+  let off = 0;
+  const readCString = (): string => {
+    const end = buf.indexOf(0, off);
+    if (end < 0) return '';
+    const str = buf.subarray(off, end).toString('utf8');
+    off = end + 1;
+    return str;
+  };
+
+  readCString(); // signature "UnityFS"
+  const formatVer = buf.readUInt32BE(off);
+  off += 4;
+  readCString(); // unityVersion
+  readCString(); // engineVersion
+  const fileSize = Number(buf.readBigInt64BE(off));
+  off += 8;
+  const compInfoSize = buf.readUInt32BE(off);
+  off += 4;
+  const uncompInfoSize = buf.readUInt32BE(off);
+  off += 4;
+  const flags = buf.readUInt32BE(off);
+  off += 4;
+
+  if (fileSize <= 0 || compInfoSize <= 0 || uncompInfoSize <= 0 || uncompInfoSize > 64 * 1024 * 1024) {
+    return [];
+  }
+
+  if (formatVer >= 7) {
+    off = (off + 15) & ~15;
+  }
+
+  const compType = flags & 0x3f;
+  const infoAtEnd = (flags & 0x80) !== 0;
+  const blockInfoOff = infoAtEnd ? buf.length - compInfoSize : off;
+  if (blockInfoOff < 0 || blockInfoOff + compInfoSize > buf.length) return [];
+
+  const compInfoBuf = buf.subarray(blockInfoOff, blockInfoOff + compInfoSize);
+  let blockInfoBuf: Buffer;
+  if (compType === 0) {
+    blockInfoBuf = compInfoBuf;
+  } else if (compType === 2 || compType === 3) {
+    blockInfoBuf = decompressLz4Block(compInfoBuf, uncompInfoSize);
+  } else {
+    // LZMA (1) không giải nén trực tiếp trong pure JS ở bước này
+    return [];
+  }
+
+  let bOff = 16; // uncompressedDataHash
+  if (bOff + 4 > blockInfoBuf.length) return [];
+  const blockCount = blockInfoBuf.readInt32BE(bOff);
+  bOff += 4;
+  if (blockCount < 0 || blockCount > 100_000) return [];
+
+  const blocks: Array<{ uncompSize: number; compSize: number; flags: number }> = [];
+  let totalDataUncomp = 0;
+  for (let i = 0; i < blockCount; i += 1) {
+    if (bOff + 10 > blockInfoBuf.length) return [];
+    const uSize = blockInfoBuf.readUInt32BE(bOff);
+    const cSize = blockInfoBuf.readUInt32BE(bOff + 4);
+    const bFlags = blockInfoBuf.readUInt16BE(bOff + 8);
+    bOff += 10;
+    blocks.push({ uncompSize: uSize, compSize: cSize, flags: bFlags });
+    totalDataUncomp += uSize;
+  }
+
+  if (totalDataUncomp > 512 * 1024 * 1024) return [];
+
+  if (bOff + 4 > blockInfoBuf.length) return [];
+  const dirCount = blockInfoBuf.readInt32BE(bOff);
+  bOff += 4;
+  if (dirCount < 0 || dirCount > 50_000) return [];
+
+  const nodes: Array<{ offset: number; size: number; flags: number; path: string }> = [];
+  for (let i = 0; i < dirCount; i += 1) {
+    if (bOff + 20 > blockInfoBuf.length) break;
+    const nodeOffset = Number(blockInfoBuf.readBigInt64BE(bOff));
+    const nodeSize = Number(blockInfoBuf.readBigInt64BE(bOff + 8));
+    const nodeFlags = blockInfoBuf.readUInt32BE(bOff + 16);
+    bOff += 20;
+    const end = blockInfoBuf.indexOf(0, bOff);
+    if (end < 0) break;
+    const path = blockInfoBuf.subarray(bOff, end).toString('utf8');
+    bOff = end + 1;
+    nodes.push({ offset: nodeOffset, size: nodeSize, flags: nodeFlags, path });
+  }
+
+  let dataOff = infoAtEnd ? off : off + compInfoSize;
+  if ((flags & 0x200) !== 0) {
+    dataOff = (dataOff + 15) & ~15;
+  }
+
+  const dataParts: Buffer[] = [];
+  for (const blk of blocks) {
+    if (dataOff + blk.compSize > buf.length) return [];
+    const slice = buf.subarray(dataOff, dataOff + blk.compSize);
+    dataOff += blk.compSize;
+    const bComp = blk.flags & 0x3f;
+    if (bComp === 0) {
+      dataParts.push(slice);
+    } else if (bComp === 2 || bComp === 3) {
+      dataParts.push(decompressLz4Block(slice, blk.uncompSize));
+    } else {
+      return [];
+    }
+  }
+
+  const joined = Buffer.concat(dataParts);
+  const out: Array<{ name: string; data: Buffer }> = [];
+  for (const node of nodes) {
+    if (node.size <= 0 || node.offset + node.size > joined.length) continue;
+    // Flag bit 2 (4) thường là SerializedFile (.assets / CAB-*)
+    out.push({
+      name: node.path,
+      data: joined.subarray(node.offset, node.offset + node.size),
+    });
+  }
+  return out;
+}
+
+// ============================================================================
+// 3. Ren'Py .rpa (RPA-2.0 / RPA-3.0 / RPA-3.2) Archive Reader
+// ============================================================================
+export type RpaEntry = {
+  path: string;
+  offset: number;
+  length: number;
+  prefix: Buffer;
+};
+
+function decodeMinimalPickle(buf: Buffer): unknown {
+  const stack: unknown[] = [];
+  const memo = new Map<number, unknown>();
+  const marks: number[] = [];
+  let off = 0;
+
+  const readLine = (): string => {
+    const nl = buf.indexOf(0x0a, off);
+    const end = nl >= 0 ? nl : buf.length;
+    const s = buf.subarray(off, end).toString('utf8').replace(/\r$/, '');
+    off = nl >= 0 ? nl + 1 : buf.length;
+    return s;
+  };
+
+  while (off < buf.length) {
+    const op = buf[off++]!;
+    switch (op) {
+      case 0x80: // PROTO
+        off += 1;
+        break;
+      case 0x95: // FRAME
+        off += 8;
+        break;
+      case 0x2e: // STOP
+        return stack.pop();
+      case 0x28: // MARK
+        marks.push(stack.length);
+        break;
+      case 0x7d: // EMPTY_DICT
+        stack.push({});
+        break;
+      case 0x5d: // EMPTY_LIST
+        stack.push([]);
+        break;
+      case 0x4e: // NONE
+        stack.push(null);
+        break;
+      case 0x88: // NEWTRUE
+        stack.push(true);
+        break;
+      case 0x89: // NEWFALSE
+        stack.push(false);
+        break;
+      case 0x4b: // BININT1
+        stack.push(buf[off++]!);
+        break;
+      case 0x4d: // BININT2
+        stack.push(buf.readUInt16LE(off));
+        off += 2;
+        break;
+      case 0x4a: // BININT
+        stack.push(buf.readInt32LE(off));
+        off += 4;
+        break;
+      case 0x8a: {
+        // LONG1
+        const n = buf[off++]!;
+        let val = 0n;
+        for (let i = 0; i < n; i += 1) {
+          val |= BigInt(buf[off + i]!) << BigInt(i * 8);
+        }
+        if (n > 0 && (buf[off + n - 1]! & 0x80) !== 0) {
+          val -= 1n << BigInt(n * 8);
+        }
+        off += n;
+        stack.push(Number(val));
+        break;
+      }
+      case 0x8b: {
+        // LONG4
+        const n = buf.readInt32LE(off);
+        off += 4;
+        let val = 0n;
+        for (let i = 0; i < n; i += 1) {
+          val |= BigInt(buf[off + i]!) << BigInt(i * 8);
+        }
+        off += n;
+        stack.push(Number(val));
+        break;
+      }
+      case 0x58: {
+        // BINUNICODE
+        const len = buf.readUInt32LE(off);
+        off += 4;
+        stack.push(buf.subarray(off, off + len).toString('utf8'));
+        off += len;
+        break;
+      }
+      case 0x8c: {
+        // SHORT_BINUNICODE
+        const len = buf[off++]!;
+        stack.push(buf.subarray(off, off + len).toString('utf8'));
+        off += len;
+        break;
+      }
+      case 0x55: {
+        // SHORT_BINSTRING
+        const len = buf[off++]!;
+        stack.push(buf.subarray(off, off + len).toString('latin1'));
+        off += len;
+        break;
+      }
+      case 0x54: {
+        // BINSTRING
+        const len = buf.readInt32LE(off);
+        off += 4;
+        stack.push(buf.subarray(off, off + len).toString('latin1'));
+        off += len;
+        break;
+      }
+      case 0x42: {
+        // BINBYTES
+        const len = buf.readUInt32LE(off);
+        off += 4;
+        stack.push(Buffer.from(buf.subarray(off, off + len)));
+        off += len;
+        break;
+      }
+      case 0x43: {
+        // SHORT_BINBYTES
+        const len = buf[off++]!;
+        stack.push(Buffer.from(buf.subarray(off, off + len)));
+        off += len;
+        break;
+      }
+      case 0x8e: {
+        // BINBYTES8
+        const len = Number(buf.readBigUInt64LE(off));
+        off += 8;
+        stack.push(Buffer.from(buf.subarray(off, off + len)));
+        off += len;
+        break;
+      }
+      case 0x8d: {
+        // BINUNICODE8
+        const len = Number(buf.readBigUInt64LE(off));
+        off += 8;
+        stack.push(buf.subarray(off, off + len).toString('utf8'));
+        off += len;
+        break;
+      }
+      case 0x85: {
+        // TUPLE1
+        const a = stack.pop();
+        stack.push([a]);
+        break;
+      }
+      case 0x86: {
+        // TUPLE2
+        const b = stack.pop();
+        const a = stack.pop();
+        stack.push([a, b]);
+        break;
+      }
+      case 0x87: {
+        // TUPLE3
+        const c = stack.pop();
+        const b = stack.pop();
+        const a = stack.pop();
+        stack.push([a, b, c]);
+        break;
+      }
+      case 0x74: {
+        // TUPLE
+        const markIdx = marks.pop() ?? 0;
+        const items = stack.splice(markIdx);
+        stack.push(items);
+        break;
+      }
+      case 0x61: {
+        // APPEND
+        const item = stack.pop();
+        const list = stack[stack.length - 1];
+        if (Array.isArray(list)) list.push(item);
+        break;
+      }
+      case 0x65: {
+        // APPENDS
+        const markIdx = marks.pop() ?? 0;
+        const items = stack.splice(markIdx);
+        const list = stack[stack.length - 1];
+        if (Array.isArray(list)) list.push(...items);
+        break;
+      }
+      case 0x73: {
+        // SETITEM
+        const val = stack.pop();
+        const key = String(stack.pop());
+        const dict = stack[stack.length - 1];
+        if (dict && typeof dict === 'object' && !Array.isArray(dict)) {
+          (dict as Record<string, unknown>)[key] = val;
+        }
+        break;
+      }
+      case 0x75: {
+        // SETITEMS
+        const markIdx = marks.pop() ?? 0;
+        const pairs = stack.splice(markIdx);
+        const dict = stack[stack.length - 1];
+        if (dict && typeof dict === 'object' && !Array.isArray(dict)) {
+          for (let i = 0; i + 1 < pairs.length; i += 2) {
+            (dict as Record<string, unknown>)[String(pairs[i])] = pairs[i + 1];
+          }
+        }
+        break;
+      }
+      case 0x94: // MEMOIZE
+        memo.set(memo.size, stack[stack.length - 1]);
+        break;
+      case 0x71: {
+        // BINPUT
+        const idx = buf[off++]!;
+        memo.set(idx, stack[stack.length - 1]);
+        break;
+      }
+      case 0x72: {
+        // LONG_BINPUT
+        const idx = buf.readUInt32LE(off);
+        off += 4;
+        memo.set(idx, stack[stack.length - 1]);
+        break;
+      }
+      case 0x68: {
+        // BINGET
+        const idx = buf[off++]!;
+        stack.push(memo.get(idx));
+        break;
+      }
+      case 0x6a: {
+        // LONG_BINGET
+        const idx = buf.readUInt32LE(off);
+        off += 4;
+        stack.push(memo.get(idx));
+        break;
+      }
+      case 0x70: {
+        // PUT
+        const idx = Number.parseInt(readLine(), 10);
+        memo.set(idx, stack[stack.length - 1]);
+        break;
+      }
+      case 0x67: {
+        // GET
+        const idx = Number.parseInt(readLine(), 10);
+        stack.push(memo.get(idx));
+        break;
+      }
+      default:
+        // Bỏ qua opcode không ảnh hưởng cấu trúc chỉ mục
+        break;
+    }
+  }
+
+  return stack.pop();
+}
+
+export async function readRenPyRpaIndex(rpaPath: string): Promise<RpaEntry[]> {
+  const handle = await open(rpaPath, 'r');
+  try {
+    const st = await handle.stat();
+    const hdrBuf = Buffer.alloc(Math.min(128, st.size));
+    await handle.read(hdrBuf, 0, hdrBuf.length, 0);
+    const nl = hdrBuf.indexOf(0x0a);
+    if (nl <= 0) return [];
+    const headerLine = hdrBuf.subarray(0, nl).toString('ascii').trim();
+
+    let indexOffset = 0;
+    let key = 0;
+    const parts = headerLine.split(/\s+/);
+    if (parts[0] === 'RPA-3.0' || parts[0] === 'RPA-3.2') {
+      indexOffset = Number.parseInt(parts[1] ?? '', 16);
+      key = Number.parseInt(parts[2] ?? '0', 16) || 0;
+    } else if (parts[0] === 'RPA-2.0') {
+      indexOffset = Number.parseInt(parts[1] ?? '', 16);
+    } else {
+      return [];
+    }
+
+    if (!Number.isFinite(indexOffset) || indexOffset <= 0 || indexOffset >= st.size) {
+      return [];
+    }
+
+    const compLen = st.size - indexOffset;
+    if (compLen <= 0 || compLen > 64 * 1024 * 1024) return [];
+    const compBuf = Buffer.alloc(compLen);
+    await handle.read(compBuf, 0, compLen, indexOffset);
+
+    const indexPlain = inflateSync(compBuf);
+    const decoded = decodeMinimalPickle(indexPlain);
+    if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+      return [];
+    }
+
+    const entries: RpaEntry[] = [];
+    for (const [relPath, rawTuples] of Object.entries(decoded as Record<string, unknown>)) {
+      if (!Array.isArray(rawTuples) || rawTuples.length === 0) continue;
+      const first = rawTuples[0];
+      if (!Array.isArray(first) || first.length < 2) continue;
+      const rawOffset = Number(first[0]) || 0;
+      const rawLength = Number(first[1]) || 0;
+      const rawPrefix = first[2];
+      const prefix = Buffer.isBuffer(rawPrefix)
+        ? rawPrefix
+        : typeof rawPrefix === 'string'
+          ? Buffer.from(rawPrefix, 'latin1')
+          : Buffer.alloc(0);
+
+      entries.push({
+        path: relPath.replace(/\\/g, '/'),
+        offset: rawOffset ^ key,
+        length: rawLength ^ key,
+        prefix,
+      });
+    }
+
+    return entries;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+export async function extractRenPyRpaEntry(rpaPath: string, entry: RpaEntry): Promise<Buffer> {
+  const handle = await open(rpaPath, 'r');
+  try {
+    const readLen = Math.max(0, entry.length - entry.prefix.length);
+    const body = Buffer.alloc(readLen);
+    if (readLen > 0) {
+      await handle.read(body, 0, readLen, entry.offset);
+    }
+    return entry.prefix.length > 0 ? Buffer.concat([entry.prefix, body]) : body;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+// ============================================================================
+// 4. Godot .pck (GDPC) Archive Reader & .tscn/.tres String Parser
+// ============================================================================
+export type GodotPckEntry = {
+  path: string;
+  offset: number;
+  size: number;
+};
+
+export async function readGodotPckIndex(pckPath: string): Promise<GodotPckEntry[]> {
+  const handle = await open(pckPath, 'r');
+  try {
+    const st = await handle.stat();
+    if (st.size < 32) return [];
+    const header = Buffer.alloc(Math.min(128, st.size));
+    await handle.read(header, 0, header.length, 0);
+    if (header.subarray(0, 4).toString('ascii') !== 'GDPC') return [];
+
+    const packVersion = header.readUInt32LE(4);
+    let cursor = 20; // magic(4)+packVer(4)+maj(4)+min(4)+patch(4)
+    let filesBase = 0;
+
+    if (packVersion >= 2) {
+      const flags = header.readUInt32LE(cursor);
+      cursor += 4;
+      filesBase = Number(header.readBigUInt64LE(cursor));
+      cursor += 8;
+      if ((flags & 2) !== 0 && packVersion >= 2) {
+        // Godot 4 dir_offset
+        const dirOffset = Number(header.readBigUInt64LE(cursor));
+        if (dirOffset > 0 && dirOffset < st.size) {
+          cursor = dirOffset;
+        }
+      } else {
+        cursor += 16 * 4; // reserved[16]
+      }
+    } else {
+      cursor += 16 * 4; // reserved[16]
+    }
+
+    const countBuf = Buffer.alloc(4);
+    await handle.read(countBuf, 0, 4, cursor);
+    cursor += 4;
+    const fileCount = countBuf.readUInt32LE(0);
+    if (fileCount === 0 || fileCount > 500_000) return [];
+
+    const dirMaxBytes = Math.min(st.size - cursor, 32 * 1024 * 1024);
+    const dirBuf = Buffer.alloc(dirMaxBytes);
+    await handle.read(dirBuf, 0, dirMaxBytes, cursor);
+
+    const entries: GodotPckEntry[] = [];
+    let dOff = 0;
+    for (let i = 0; i < fileCount && dOff + 4 <= dirBuf.length; i += 1) {
+      const pathLen = dirBuf.readUInt32LE(dOff);
+      dOff += 4;
+      if (pathLen <= 0 || dOff + pathLen + 32 > dirBuf.length) break;
+      const rawPath = dirBuf.subarray(dOff, dOff + pathLen).toString('utf8').replace(/\0+$/, '');
+      dOff += pathLen;
+      const offset = Number(dirBuf.readBigUInt64LE(dOff));
+      const size = Number(dirBuf.readBigUInt64LE(dOff + 8));
+      dOff += 16 + 16; // offset(8) + size(8) + md5(16)
+      if (packVersion >= 2) dOff += 4; // Godot 4 flags
+
+      const cleanPath = rawPath.replace(/^res:\/\//i, '').replace(/\\/g, '/');
+      entries.push({
+        path: cleanPath,
+        offset: packVersion >= 2 ? filesBase + offset : offset,
+        size,
+      });
+    }
+    return entries;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+export async function extractGodotPckEntry(pckPath: string, entry: GodotPckEntry): Promise<Buffer> {
+  const handle = await open(pckPath, 'r');
+  try {
+    const out = Buffer.alloc(entry.size);
+    await handle.read(out, 0, entry.size, entry.offset);
+    return out;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+export function extractGodotSceneStrings(
+  content: string,
+): Array<{ context: string; source: string }> {
+  const out: Array<{ context: string; source: string }> = [];
+  const propRe =
+    /^([ \t]*(?:text|dialog_text|placeholder_text|tooltip_text|title|label|message|caption|description)\s*=\s*)"((?:\\.|[^"\\])+)"/gm;
+  for (const match of content.matchAll(propRe)) {
+    const raw = match[2];
+    if (!raw) continue;
+    const unescaped = raw.replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+    out.push({
+      context: `Godot Scene @ ${match[0].slice(0, 48).trim()}`,
+      source: unescaped,
+    });
+  }
+  return out;
+}
+
+export function patchGodotSceneStrings(
+  content: string,
+  translationsBySource: Map<string, string>,
+): { text: string; updated: boolean } {
+  let updated = false;
+  const propRe =
+    /^([ \t]*(?:text|dialog_text|placeholder_text|tooltip_text|title|label|message|caption|description)\s*=\s*)"((?:\\.|[^"\\])+)"/gm;
+  const next = content.replace(propRe, (full, prefix: string, raw: string) => {
+    const unescaped = raw.replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+    const translated = translationsBySource.get(unescaped);
+    if (translated === undefined || translated === unescaped) return full;
+    updated = true;
+    const escaped = translated.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r?\n/g, '\\n');
+    return `${prefix}"${escaped}"`;
+  });
+  return { text: next, updated };
+}
+
+// ============================================================================
+// 5. Subtitle (.srt / .vtt / .ass / .ssa) Parser & Patcher
+// ============================================================================
+export function extractSubtitleEntries(
+  content: string,
+  format: 'srt' | 'vtt' | 'ass',
+): Array<{ context: string; source: string }> {
+  const results: Array<{ context: string; source: string }> = [];
+
+  if (format === 'ass') {
+    const lines = content.split(/\r?\n/);
+    lines.forEach((line, idx) => {
+      if (!/^Dialogue\s*:/i.test(line)) return;
+      const parts = line.split(',');
+      if (parts.length < 10) return;
+      const text = parts.slice(9).join(',').trim();
+      if (text) {
+        results.push({ context: `ASS[${idx}]`, source: text });
+      }
+    });
+    return results;
+  }
+
+  const blocks = content.replace(/^\uFEFF/, '').split(/\r?\n\r?\n+/);
+  blocks.forEach((block, idx) => {
+    const lines = block.split(/\r?\n/);
+    const timeIdx = lines.findIndex((l) => l.includes('-->'));
+    if (timeIdx < 0) return;
+    const textLines = lines.slice(timeIdx + 1).join('\n').trim();
+    if (textLines) {
+      results.push({ context: `${format.toUpperCase()}[${idx}]`, source: textLines });
+    }
+  });
+  return results;
+}
+
+export function patchSubtitleContent(
+  content: string,
+  format: 'srt' | 'vtt' | 'ass',
+  translationsByContext: Map<string, string>,
+): { text: string; updated: boolean } {
+  let updated = false;
+  if (format === 'ass') {
+    const lines = content.split(/\r?\n/);
+    const nextLines = lines.map((line, idx) => {
+      const nextText = translationsByContext.get(`ASS[${idx}]`);
+      if (nextText === undefined) return line;
+      const parts = line.split(',');
+      if (parts.length < 10) return line;
+      updated = true;
+      return [...parts.slice(0, 9), nextText.replace(/\r?\n/g, '\\N')].join(',');
+    });
+    return { text: nextLines.join('\r\n'), updated };
+  }
+
+  const hasBom = content.startsWith('\uFEFF');
+  const blocks = (hasBom ? content.slice(1) : content).split(/\r?\n\r?\n/);
+  const tagPrefix = format.toUpperCase();
+  const nextBlocks = blocks.map((block, idx) => {
+    const nextText = translationsByContext.get(`${tagPrefix}[${idx}]`);
+    if (nextText === undefined) return block;
+    const lines = block.split(/\r?\n/);
+    const timeIdx = lines.findIndex((l) => l.includes('-->'));
+    if (timeIdx < 0) return block;
+    updated = true;
+    return [...lines.slice(0, timeIdx + 1), nextText].join('\r\n');
+  });
+  return { text: (hasBom ? '\uFEFF' : '') + nextBlocks.join('\r\n\r\n'), updated };
+}
