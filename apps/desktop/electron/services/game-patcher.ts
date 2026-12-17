@@ -10,10 +10,13 @@ import { renderTranslatedTextOnImage } from './image-ocr';
 import { parseUnityAssetsFile, patchUnityAssetsBuffer } from './unity-assets';
 import type { MonoFieldEdit } from './unity-assets';
 import {
+  buildEmptyUnrealUtocBuffer,
   buildLocresV2Buffer,
   buildUncompressedUnrealPakBuffer,
+  detectUnrealIoStoreInfo,
   extractUnrealPakEntryData,
   findUnrealContentBaseDir,
+  mergeUnrealIniConfig,
   patchLocmetaBuffer,
   patchLocresBuffer,
   readUnrealPakIndex,
@@ -938,6 +941,12 @@ export async function buildLocalizationPackage(
       const contentBaseDir = await findUnrealContentBaseDir(input.gamePath);
       const relContentBase = relative(input.gamePath, contentBaseDir).replace(/\\/g, '/');
       let detectedPakVersion = 0;
+      let baseDefaultEngineText: string | null = null;
+      let baseDefaultEnginePath: string | null = null;
+      let blockedDefaultEngine = false;
+      let baseUserSettingsText: string | null = null;
+      let baseUserSettingsPath: string | null = null;
+      let blockedUserSettings = false;
 
       for (const [pakRel, innerMap] of unrealPakGroups.entries()) {
         try {
@@ -946,6 +955,38 @@ export async function buildLocalizationPackage(
           if (scan.error || scan.entries.length === 0) continue;
           if (scan.version > 0) {
             detectedPakVersion = Math.max(detectedPakVersion, scan.version);
+          }
+
+          if (baseDefaultEngineText === null && !blockedDefaultEngine) {
+            const engEntry = scan.entries.find((e) =>
+              /(?:^|\/)config\/defaultengine\.ini$/i.test(e.path),
+            );
+            if (engEntry) {
+              try {
+                baseDefaultEngineText = (
+                  await extractUnrealPakEntryData(srcPakPath, engEntry)
+                ).toString('utf8');
+                baseDefaultEnginePath = engEntry.path;
+              } catch {
+                blockedDefaultEngine = true;
+              }
+            }
+          }
+
+          if (baseUserSettingsText === null && !blockedUserSettings) {
+            const gusEntry = scan.entries.find((e) =>
+              /(?:^|\/)config\/defaultgameusersettings\.ini$/i.test(e.path),
+            );
+            if (gusEntry) {
+              try {
+                baseUserSettingsText = (
+                  await extractUnrealPakEntryData(srcPakPath, gusEntry)
+                ).toString('utf8');
+                baseUserSettingsPath = gusEntry.path;
+              } catch {
+                blockedUserSettings = true;
+              }
+            }
           }
 
           const pakEntryByLower = new Map(
@@ -1099,16 +1140,69 @@ export async function buildLocalizationPackage(
       }
 
       if (patchedPakEntries.length > 0) {
-        if (input.addAndSelectVietnamese !== false) {
-          const settingsIniRel = relContentBase
-            ? `${relContentBase}/Config/DefaultGameUserSettings.ini`
-            : 'Config/DefaultGameUserSettings.ini';
+        const firstProjPrefix = patchedPakEntries[0]?.relPath.match(/^([^/]+)\/Content\//i)?.[1];
+        const iniProjectPrefix = relContentBase || firstProjPrefix || '';
+
+        if (baseDefaultEngineText === null && !blockedDefaultEngine) {
+          const diskDefaultEngine = join(contentBaseDir, 'Config', 'DefaultEngine.ini');
+          if (existsSync(diskDefaultEngine)) {
+            try {
+              baseDefaultEngineText = await readFile(diskDefaultEngine, 'utf8');
+            } catch {
+              // Bỏ qua nếu không đọc được
+            }
+          }
+        }
+
+        if (baseDefaultEngineText !== null && !blockedDefaultEngine) {
+          const defaultEngineRel =
+            baseDefaultEnginePath ||
+            (iniProjectPrefix
+              ? `${iniProjectPrefix}/Config/DefaultEngine.ini`
+              : 'Config/DefaultEngine.ini');
+          if (
+            !patchedPakEntries.some(
+              (p) => p.relPath.toLowerCase() === defaultEngineRel.toLowerCase(),
+            )
+          ) {
+            const engUpdates: Array<{ section: string; key: string; value: string }> = [
+              {
+                section: 'ConsoleVariables',
+                key: 'Localization.AlwaysLoadNativeLocalizationDataDuringInitialization',
+                value: '1',
+              },
+            ];
+            if (input.addAndSelectVietnamese !== false) {
+              engUpdates.push(
+                { section: 'Internationalization', key: 'Culture', value: 'vi' },
+                { section: 'Internationalization', key: 'Language', value: 'vi' },
+                { section: 'Internationalization', key: 'Locale', value: 'vi' },
+              );
+            }
+            patchedPakEntries.push({
+              relPath: defaultEngineRel,
+              data: Buffer.from(mergeUnrealIniConfig(baseDefaultEngineText, engUpdates), 'utf8'),
+            });
+          }
+        }
+
+        if (input.addAndSelectVietnamese !== false && !blockedUserSettings) {
+          const settingsIniRel =
+            baseUserSettingsPath ||
+            (iniProjectPrefix
+              ? `${iniProjectPrefix}/Config/DefaultGameUserSettings.ini`
+              : 'Config/DefaultGameUserSettings.ini');
           if (
             !patchedPakEntries.some((p) => p.relPath.toLowerCase() === settingsIniRel.toLowerCase())
           ) {
+            const mergedUserSettings = mergeUnrealIniConfig(baseUserSettingsText, [
+              { section: 'Internationalization', key: 'Language', value: 'vi' },
+              { section: 'Internationalization', key: 'Locale', value: 'vi' },
+              { section: 'Internationalization', key: 'Culture', value: 'vi' },
+            ]);
             patchedPakEntries.push({
               relPath: settingsIniRel,
-              data: Buffer.from('[Internationalization]\r\nCulture=vi\r\n', 'utf8'),
+              data: Buffer.from(mergedUserSettings, 'utf8'),
             });
           }
         }
@@ -1136,6 +1230,32 @@ export async function buildLocalizationPackage(
           gameRelative: modPakRel,
           mode: 'add',
         });
+
+        // UE5 bật bUseIoStore=True sẽ từ chối mount .pak nếu thiếu cặp .utoc / .ucas đi kèm ("utoc not found")
+        const ioStoreInfo = await detectUnrealIoStoreInfo(input.gamePath);
+        if (ioStoreInfo.hasIoStore) {
+          const companion = buildEmptyUnrealUtocBuffer({
+            tocVersion: ioStoreInfo.tocVersion,
+            compressionBlockSize: ioStoreInfo.compressionBlockSize,
+            containerSeed: modPakRel,
+          });
+          const modUtocRel = modPakRel.replace(/\.pak$/i, '.utoc');
+          const modUcasRel = modPakRel.replace(/\.pak$/i, '.ucas');
+          await writeFile(join(payloadDir, modUtocRel), companion.utoc);
+          await writeFile(join(payloadDir, modUcasRel), companion.ucas);
+          manifestFiles.push(
+            {
+              packageRelative: modUtocRel,
+              gameRelative: modUtocRel,
+              mode: 'add',
+            },
+            {
+              packageRelative: modUcasRel,
+              gameRelative: modUcasRel,
+              mode: 'add',
+            },
+          );
+        }
       }
     }
 

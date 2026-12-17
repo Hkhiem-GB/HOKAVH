@@ -1321,19 +1321,23 @@ export function buildUncompressedUnrealPakBuffer(
     phiMapParts.push(rec);
   }
   const pathHashIndexBuf = Buffer.concat([...phiMapParts, fullDirBuf]);
-
-  const phiOffset = cursor;
   const phiSize = pathHashIndexBuf.length;
   const phiHash = createHash('sha1').update(pathHashIndexBuf).digest();
-  cursor += phiSize;
 
-  const fdiOffset = cursor;
   const fdiSize = fullDirBuf.length;
   const fdiHash = createHash('sha1').update(fullDirBuf).digest();
-  cursor += fdiSize;
+
+  // Sắp xếp v11/v12 theo đúng thứ tự chuẩn của UnrealPak:
+  // [Payloads] [IndexHeader] [PathHashIndex] [FullDirectoryIndex] [Footer]
+  const mountPointBuf = writeUtf8FString('../../../');
+  // mountPoint + entryCount(4) + seed(8) + flag1(4) + phiMeta(16) + phiHash(20) + flag1(4) + fdiMeta(16) + fdiHash(20) + encSize(4) + encodedBuf + nonEncodedCount(4)
+  const indexOffset = cursor;
+  const indexSize = mountPointBuf.length + 96 + encodedBuf.length + 4;
+  const phiOffset = indexOffset + indexSize;
+  const fdiOffset = phiOffset + phiSize;
 
   const idxParts: Buffer[] = [];
-  idxParts.push(writeUtf8FString('../../../'));
+  idxParts.push(mountPointBuf);
   const entryCountBuf = Buffer.alloc(4);
   entryCountBuf.writeInt32LE(indexMeta.length, 0);
   const seedBuf = Buffer.alloc(8);
@@ -1370,8 +1374,6 @@ export function buildUncompressedUnrealPakBuffer(
   );
 
   const indexBuf = Buffer.concat(idxParts);
-  const indexOffset = cursor;
-  const indexSize = indexBuf.length;
   const indexHash = createHash('sha1').update(indexBuf).digest();
 
   // FPakInfo v11/v12 chuẩn: Guid(16) + bEncryptedIndex(1) + Magic(4) + Version(4) + IndexOffset(8) + IndexSize(8) + IndexHash(20) + CompressionMethods(160) = 221 bytes
@@ -1383,7 +1385,128 @@ export function buildUncompressedUnrealPakBuffer(
   footer.writeBigInt64LE(BigInt(indexSize), 33);
   indexHash.copy(footer, 41, 0, 20);
 
-  return Buffer.concat([...payloadParts, pathHashIndexBuf, fullDirBuf, indexBuf, footer]);
+  return Buffer.concat([...payloadParts, indexBuf, pathHashIndexBuf, fullDirBuf, footer]);
+}
+
+const UTOC_MAGIC = Buffer.from('-==--==--==--==-', 'ascii');
+const UTOC_HEADER_SIZE = 144;
+
+export type UnrealIoStoreInfo = {
+  hasIoStore: boolean;
+  tocVersion: number;
+  compressionBlockSize: number;
+  utocFiles: string[];
+};
+
+export function buildEmptyUnrealUtocBuffer(options?: {
+  tocVersion?: number;
+  compressionBlockSize?: number;
+  containerSeed?: string | bigint;
+}): { utoc: Buffer; ucas: Buffer; containerId: bigint } {
+  // UE 4.26..5.x chấp nhận Version trong khoảng 2..8; mặc định 8 cho UE5 hiện đại
+  const rawVersion = options?.tocVersion ?? 8;
+  const tocVersion = Math.min(8, Math.max(2, Math.trunc(rawVersion)));
+  const compressionBlockSize =
+    options?.compressionBlockSize && options.compressionBlockSize > 0
+      ? Math.trunc(options.compressionBlockSize)
+      : 0x10000;
+
+  let containerId: bigint;
+  if (typeof options?.containerSeed === 'bigint') {
+    containerId = options.containerSeed;
+  } else {
+    const digest = createHash('sha256')
+      .update(options?.containerSeed ?? 'HOKAVH_Vi_999_P')
+      .digest();
+    containerId = digest.readBigUInt64LE(0);
+  }
+  if (containerId === 0n || containerId === 0xffffffffffffffffn) {
+    containerId = 0x484f4b4156483031n;
+  }
+
+  // FIoStoreTocHeader (144 bytes, 0 entry, PartitionCount=1 để mở .ucas 0-byte hợp lệ)
+  const utoc = Buffer.alloc(UTOC_HEADER_SIZE, 0);
+  UTOC_MAGIC.copy(utoc, 0);
+  utoc.writeUInt8(tocVersion, 16);
+  utoc.writeUInt32LE(UTOC_HEADER_SIZE, 20);
+  utoc.writeUInt32LE(0, 24); // TocEntryCount
+  utoc.writeUInt32LE(0, 28); // TocCompressedBlockEntryCount
+  utoc.writeUInt32LE(12, 32); // TocCompressedBlockEntrySize
+  utoc.writeUInt32LE(0, 36); // CompressionMethodNameCount
+  utoc.writeUInt32LE(32, 40); // CompressionMethodNameLength
+  utoc.writeUInt32LE(compressionBlockSize, 44);
+  utoc.writeUInt32LE(0, 48); // DirectoryIndexSize
+  utoc.writeUInt32LE(1, 52); // PartitionCount = 1 (đi kèm file .ucas rỗng 0 byte)
+  utoc.writeBigUInt64LE(containerId, 56);
+
+  return {
+    utoc,
+    ucas: Buffer.alloc(0),
+    containerId,
+  };
+}
+
+export function mergeUnrealIniConfig(
+  baseIniText: string | null | undefined,
+  updates: Array<{ section: string; key: string; value: string }>,
+): string {
+  const eol = '\r\n';
+  const lines = baseIniText
+    ? baseIniText.replace(/^\uFEFF/, '').split(/\r?\n/)
+    : [];
+
+  for (const upd of updates) {
+    const targetSectionHeader = `[${upd.section}]`;
+    const targetSectionLower = targetSectionHeader.toLowerCase();
+    const keyLower = upd.key.toLowerCase();
+
+    let secStart = -1;
+    let secEnd = lines.length;
+    for (let i = 0; i < lines.length; i += 1) {
+      const trimmed = lines[i]!.trim();
+      if (/^\[.+\]$/.test(trimmed)) {
+        if (secStart === -1 && trimmed.toLowerCase() === targetSectionLower) {
+          secStart = i;
+        } else if (secStart !== -1) {
+          secEnd = i;
+          break;
+        }
+      }
+    }
+
+    const newLine = `${upd.key}=${upd.value}`;
+    if (secStart === -1) {
+      if (lines.length > 0 && lines[lines.length - 1]!.trim() !== '') {
+        lines.push('');
+      }
+      lines.push(targetSectionHeader, newLine);
+      continue;
+    }
+
+    let replaced = false;
+    let lastNonEmptyInSec = secStart;
+    for (let i = secStart + 1; i < secEnd; i += 1) {
+      const trimmed = lines[i]!.trim();
+      if (trimmed !== '') {
+        lastNonEmptyInSec = i;
+      }
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx > 0 && !trimmed.startsWith(';') && !trimmed.startsWith('#')) {
+        const lineKey = trimmed.slice(0, eqIdx).trim().toLowerCase();
+        if (lineKey === keyLower) {
+          lines[i] = newLine;
+          replaced = true;
+          break;
+        }
+      }
+    }
+
+    if (!replaced) {
+      lines.splice(lastNonEmptyInSec + 1, 0, newLine);
+    }
+  }
+
+  return `${lines.join(eol).replace(/(\r\n)+$/, '')}${eol}`;
 }
 
 export async function findUnrealContentBaseDir(gamePath: string): Promise<string> {
@@ -1432,6 +1555,7 @@ export async function collectUnrealPakFiles(gamePath: string): Promise<{
   contentBaseDir: string;
   pakFiles: string[];
   hasIoStore: boolean;
+  utocFiles: string[];
 }> {
   const contentBaseDir = await findUnrealContentBaseDir(gamePath);
   const candidatePaksDirs = new Set<string>([
@@ -1458,6 +1582,8 @@ export async function collectUnrealPakFiles(gamePath: string): Promise<{
 
   const pakFiles: string[] = [];
   const seenPaks = new Set<string>();
+  const utocFiles: string[] = [];
+  const seenUtocs = new Set<string>();
   let hasIoStore = false;
 
   const scanPaksDir = async (dir: string, depth: number) => {
@@ -1476,8 +1602,12 @@ export async function collectUnrealPakFiles(gamePath: string): Promise<{
               seenPaks.add(full.toLowerCase());
               pakFiles.push(full);
             }
-          } else if (lower.endsWith('.utoc') || lower.endsWith('.ucas')) {
+          } else if ((lower.endsWith('.utoc') || lower.endsWith('.ucas')) && !/^hokavh_/i.test(lower)) {
             hasIoStore = true;
+            if (lower.endsWith('.utoc') && !seenUtocs.has(full.toLowerCase())) {
+              seenUtocs.add(full.toLowerCase());
+              utocFiles.push(full);
+            }
           }
         }
       }
@@ -1490,7 +1620,60 @@ export async function collectUnrealPakFiles(gamePath: string): Promise<{
     await scanPaksDir(paksDir, 0);
   }
 
-  return { contentBaseDir, pakFiles, hasIoStore };
+  return { contentBaseDir, pakFiles, hasIoStore, utocFiles };
+}
+
+export async function detectUnrealIoStoreInfo(gamePath: string): Promise<UnrealIoStoreInfo> {
+  const { hasIoStore, utocFiles } = await collectUnrealPakFiles(gamePath);
+  if (!hasIoStore && utocFiles.length === 0) {
+    return {
+      hasIoStore: false,
+      tocVersion: 8,
+      compressionBlockSize: 0x10000,
+      utocFiles: [],
+    };
+  }
+
+  // Ưu tiên đọc header của gói chính trước (thay vì global.utoc) để lấy Version & CompressionBlockSize khớp engine game
+  const sortedUtocs = [...utocFiles].sort((a, b) => {
+    const aGlobal = /(?:^|[\\/])global\.utoc$/i.test(a) ? 1 : 0;
+    const bGlobal = /(?:^|[\\/])global\.utoc$/i.test(b) ? 1 : 0;
+    return aGlobal - bGlobal;
+  });
+
+  let tocVersion = 8;
+  let compressionBlockSize = 0x10000;
+
+  for (const utocPath of sortedUtocs) {
+    let handle: Awaited<ReturnType<typeof open>> | null = null;
+    try {
+      handle = await open(utocPath, 'r');
+      const header = Buffer.alloc(64);
+      const { bytesRead } = await handle.read(header, 0, 64, 0);
+      if (bytesRead >= 48 && header.subarray(0, 16).equals(UTOC_MAGIC)) {
+        const ver = header.readUInt8(16);
+        if (ver >= 2 && ver <= 8) {
+          tocVersion = ver;
+        }
+        const blk = header.readUInt32LE(44);
+        if (blk >= 4096 && blk <= 1024 * 1024) {
+          compressionBlockSize = blk;
+        }
+        break;
+      }
+    } catch {
+      // Thử .utoc tiếp theo
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
+
+  return {
+    hasIoStore: true,
+    tocVersion,
+    compressionBlockSize,
+    utocFiles,
+  };
 }
 
 export async function findLooseUnrealFilesByExt(
