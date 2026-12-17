@@ -488,12 +488,12 @@ export default function PackagingPage({
                     />
                     <div>
                       <strong>
-                        Thêm tùy chọn “Tiếng Việt” vào menu & tự chọn Tiếng Việt đầu tiên khi vào game
+                        Thêm tùy chọn “Tiếng Việt” vào menu & tự chọn Tiếng Việt khi vào game
                       </strong>
                       <p>
-                        Tự động chèn “Tiếng Việt” lên đầu danh sách ngôn ngữ (Ren’Py, Unreal
-                        .locmeta, Unity, Construct/NW.js) và đặt làm ngôn ngữ mặc định ngay lần mở
-                        game đầu tiên.
+                        Tự động nhận diện giao diện chọn ngôn ngữ: chèn nút Tiếng Việt nếu engine hỗ
+                        trợ, hoặc giữ nguyên Tiếng Anh và thay thế ngôn ngữ cuối cùng thành Tiếng
+                        Việt rồi đặt làm ngôn ngữ mở game.
                       </p>
                     </div>
                   </label>

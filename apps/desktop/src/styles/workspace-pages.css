@@ -250,8 +250,54 @@
   border-bottom: 0;
 }
 
+.workspace-table tbody tr {
+  transition: background 140ms ease;
+}
+
+.workspace-table tbody tr:hover td {
+  background: rgba(56, 189, 248, 0.035);
+}
+
 .workspace-table td strong {
   color: var(--text-primary);
+}
+
+.backup-table .backup-game-cell {
+  min-width: 280px;
+}
+
+.backup-game-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.backup-game-path {
+  margin-top: 5px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  word-break: break-all;
+}
+
+.backup-created-time {
+  margin-top: 4px;
+  font-size: 11px;
+  color: #7dd3fc;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.9;
+}
+
+.backup-table .backup-note-cell {
+  min-width: 240px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.backup-size-tag {
+  color: var(--text-muted);
+  white-space: nowrap;
 }
 
 .workspace-code {

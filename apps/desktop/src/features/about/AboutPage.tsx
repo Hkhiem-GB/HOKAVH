@@ -29,7 +29,7 @@ const WORKFLOW_STEPS = [
 ];
 
 export default function AboutPage({ onNavigate }: AboutPageProps) {
-  const [appVersion, setAppVersion] = useState('1.3.4');
+  const [appVersion, setAppVersion] = useState('1.3.5');
 
   useEffect(() => {
     let active = true;

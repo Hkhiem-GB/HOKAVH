@@ -116,7 +116,12 @@
 
 .ui-card {
     min-width: 0;
-    background: linear-gradient(180deg, rgba(25, 30, 42, 0.96) 0%, rgba(20, 24, 34, 0.98) 100%);
+    background: linear-gradient(
+        165deg,
+        rgba(19, 26, 44, 0.88) 0%,
+        rgba(12, 17, 30, 0.94) 100%
+    );
+    backdrop-filter: blur(14px);
     border: 1px solid var(--border);
     border-radius: 12px;
     box-shadow: var(--surface-shadow);

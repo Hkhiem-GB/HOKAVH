@@ -11,6 +11,18 @@ type BackupPageProps = {
   onGoToLibrary: () => void;
 };
 
+function formatBackupTimestamp(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const hh = pad2(date.getHours());
+  const mm = pad2(date.getMinutes());
+  const dd = pad2(date.getDate());
+  const mo = pad2(date.getMonth() + 1);
+  const yyyy = date.getFullYear();
+  return `${hh}:${mm} - ${dd}/${mo}/${yyyy}`;
+}
+
 export default function BackupPage({
   games,
   backups,
@@ -134,38 +146,41 @@ export default function BackupPage({
 
         {backups.length > 0 ? (
           <div className="workspace-table-wrap">
-            <table className="workspace-table">
+            <table className="workspace-table backup-table">
               <thead>
                 <tr>
                   <th>Trò chơi</th>
-                  <th>Nền tảng</th>
-                  <th>Thời gian tạo</th>
+                  <th style={{ width: 120 }}>Trạng thái</th>
                   <th>Ghi chú</th>
-                  <th>Trạng thái</th>
-                  <th></th>
+                  <th style={{ width: 190, textAlign: 'right' }}>Thao tác</th>
                 </tr>
               </thead>
               <tbody>
                 {backups.map((record) => (
                   <tr key={record.id}>
-                    <td>
-                      <strong>{record.gameName}</strong>
-                      <div style={{ fontSize: 11, marginTop: 2 }}>{record.gamePath}</div>
+                    <td className="backup-game-cell">
+                      <div className="backup-game-header">
+                        <strong>{record.gameName}</strong>
+                        <Badge variant="info">{record.platform}</Badge>
+                      </div>
+                      <div className="backup-game-path">{record.gamePath}</div>
+                      <div className="backup-created-time">
+                        {formatBackupTimestamp(record.createdAt)}
+                      </div>
                     </td>
-                    <td>
-                      <Badge variant="info">{record.platform}</Badge>
-                    </td>
-                    <td>{new Date(record.createdAt).toLocaleString('vi-VN')}</td>
-                    <td>
-                      {record.note} ({record.sizeLabel})
-                    </td>
-                    <td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
                       <Badge variant={record.status === 'restored' ? 'success' : 'default'}>
                         {record.status === 'restored' ? 'Đã khôi phục' : 'Sẵn sàng'}
                       </Badge>
                     </td>
+                    <td className="backup-note-cell">
+                      {record.note} <span className="backup-size-tag">({record.sizeLabel})</span>
+                    </td>
                     <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                      <div className="workspace-actions-row" style={{ justifyContent: 'flex-end' }}>
+                      <div
+                        className="workspace-actions-row"
+                        style={{ justifyContent: 'flex-end', flexWrap: 'nowrap' }}
+                      >
                         <Button
                           variant="secondary"
                           size="sm"

@@ -13,11 +13,7 @@ import CreateProjectDialog from './components/CreateProjectDialog';
 import './ProjectListPage.css';
 
 export type { LocalizationProject, ProjectStatus };
-export type ProjectFilter =
-  | 'all'
-  | ProjectStatus
-  | 'waiting-package'
-  | 'waiting-install';
+export type ProjectFilter = 'all' | ProjectStatus;
 
 type ProjectListPageProps = {
   games?: Game[];
@@ -106,10 +102,13 @@ export default function ProjectListPage({
       if (!matchesSearch) return false;
       if (filter === 'all') return true;
       const wf = resolveProjectWorkflowState(project, games, builtPackages);
-      if (filter === 'not-started') return wf.currentStepIndex === 0;
-      if (filter === 'in-progress') return wf.currentStepIndex === 1 && project.status !== 'paused';
-      if (filter === 'waiting-package') return wf.currentStepIndex === 2;
-      if (filter === 'waiting-install') return wf.currentStepIndex === 3;
+      if (filter === 'not-started') return wf.currentStepIndex === 0 && project.status !== 'paused';
+      if (filter === 'in-progress') {
+        return (
+          (wf.currentStepIndex === 1 || wf.currentStepIndex === 2 || wf.currentStepIndex === 3) &&
+          project.status !== 'paused'
+        );
+      }
       if (filter === 'completed') return wf.isInstalled;
       if (filter === 'paused') return project.status === 'paused';
       return project.status === filter;

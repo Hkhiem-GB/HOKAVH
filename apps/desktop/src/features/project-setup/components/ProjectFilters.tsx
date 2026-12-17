@@ -9,11 +9,9 @@ type ProjectFiltersProps = {
 
 const filters: { label: string; value: ProjectFilter }[] = [
   { label: 'Tất cả', value: 'all' },
-  { label: 'Đang chờ trích xuất', value: 'not-started' },
-  { label: 'Đang dịch thuật', value: 'in-progress' },
-  { label: 'Đang chờ đóng gói', value: 'waiting-package' },
-  { label: 'Đang chờ cài Việt hóa', value: 'waiting-install' },
-  { label: 'Đã cài Việt hóa', value: 'completed' },
+  { label: 'Chưa Việt hóa', value: 'not-started' },
+  { label: 'Đang Việt hóa', value: 'in-progress' },
+  { label: 'Đã Việt hóa', value: 'completed' },
   { label: 'Tạm dừng', value: 'paused' },
 ];
 

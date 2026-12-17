@@ -10,6 +10,13 @@ import { renderTranslatedTextOnImage } from './image-ocr';
 import { parseUnityAssetsFile, patchUnityAssetsBuffer } from './unity-assets';
 import type { MonoFieldEdit } from './unity-assets';
 import {
+  applyTranslationToUnityEntryValues,
+  detectUnrealLanguageUiPlan,
+  findUnrealSavedUserSettingsPaths,
+  patchUnityLanguagesDatabase,
+  selectConstructC2ArrayTargetLang,
+} from './language-ui';
+import {
   buildEmptyUnrealUtocBuffer,
   buildLocresV2Buffer,
   buildUncompressedUnrealPakBuffer,
@@ -17,6 +24,7 @@ import {
   extractUnrealPakEntryData,
   findUnrealContentBaseDir,
   mergeUnrealIniConfig,
+  parseLocmetaCultures,
   patchLocmetaBuffer,
   patchLocresBuffer,
   readUnrealPakIndex,
@@ -91,6 +99,10 @@ export type PackageManifest = {
   builtAt: string;
   releaseNotes: string;
   files: Array<{ packageRelative: string; gameRelative: string; mode: 'add' | 'replace' }>;
+  unrealPostInstall?: {
+    projectNames: string[];
+    targetCulture: string;
+  };
 };
 
 type InstallReceipt = {
@@ -99,6 +111,7 @@ type InstallReceipt = {
   packageName: string;
   backupFolderPath?: string;
   installedFiles: Array<{ gameRelative: string; mode: 'add' | 'replace' }>;
+  savedIniBackups?: Array<{ path: string; originalContent: string }>;
 };
 
 export function resolveProjectsRoot(projectsDir: string): string {
@@ -351,6 +364,116 @@ function setNestedJsonValue(root: unknown, rawKeyPath: string, value: string): b
   return false;
 }
 
+/**
+ * Áp dụng bản dịch JSON theo chính sách UI ngôn ngữ:
+ * - Construct c2array (>= 2 ngôn ngữ): GIỮ NGUYÊN cột Tiếng Anh, thay thế cột ngôn ngữ cuối cùng.
+ * - Unity / JSON `languages[]` mở rộng: GIỮ NGUYÊN Tiếng Anh, chèn thêm `{ code: 'vi', fallbackDisplayName: 'Tiếng Việt' }`.
+ * - Unity `entries[].values[]`: GIỮ NGUYÊN `en`, thêm nhánh `'vi'` vào mảng values.
+ */
+function patchJsonWithLanguagePolicy(
+  parsed: unknown,
+  items: PackEntryInput[],
+  options: { addAndSelectVietnamese: boolean; spriteFontCharset?: string; fileLower?: string },
+): boolean {
+  if (!parsed || typeof parsed !== 'object') return false;
+
+  if (
+    !Array.isArray(parsed) &&
+    (parsed as { c2array?: unknown }).c2array === true &&
+    Array.isArray((parsed as { data?: unknown[] }).data)
+  ) {
+    const c2Data = (parsed as { data: unknown[][][] }).data;
+    const { mode, targetLangX } = selectConstructC2ArrayTargetLang(c2Data);
+    let updatedC2 = false;
+
+    for (const item of items) {
+      let targetValue = item.target;
+      const isLangCell =
+        options.addAndSelectVietnamese && item.context.includes('[CHỌN NGÔN NGỮ');
+
+      if (mode === 'replace-last') {
+        if (isLangCell) {
+          targetValue = 'Tiếng Việt';
+        }
+        if (isLangCell && options.spriteFontCharset) {
+          targetValue = fitTextToSpriteCharset(targetValue, options.spriteFontCharset);
+        }
+        const rewrittenCtx = item.context.replace(
+          /data\[\d+\]\[(\d+)\]\[(\d+)\]/,
+          `data[${targetLangX}][$1][$2]`,
+        );
+        if (setNestedJsonValue(parsed, rewrittenCtx, targetValue)) {
+          updatedC2 = true;
+        }
+      } else {
+        if (isLangCell) {
+          targetValue = 'Tiếng Việt';
+        }
+        if (isLangCell && options.spriteFontCharset) {
+          targetValue = fitTextToSpriteCharset(targetValue, options.spriteFontCharset);
+        }
+        if (setNestedJsonValue(parsed, item.context, targetValue)) {
+          updatedC2 = true;
+        }
+      }
+    }
+
+    return updatedC2;
+  }
+
+  let updatedAny = false;
+  const hasLanguagesDb =
+    !Array.isArray(parsed) && Array.isArray((parsed as { languages?: unknown[] }).languages);
+  const hasEntriesTable =
+    !Array.isArray(parsed) && Array.isArray((parsed as { entries?: unknown[] }).entries);
+
+  for (const item of items) {
+    if (
+      hasLanguagesDb &&
+      (item.context.includes('[CHỌN NGÔN NGỮ') || /languages\[\d+\]\.fallbackDisplayName/i.test(item.context))
+    ) {
+      // Giữ nguyên tên ngôn ngữ Tiếng Anh gốc trong database; mục Tiếng Việt sẽ được thêm riêng bên dưới
+      continue;
+    }
+
+    if (hasEntriesTable) {
+      const m = item.context.match(/entries\[(\d+)\]\.values\[\d+\]\.text$/);
+      if (m?.[1]) {
+        const rowIdx = Number.parseInt(m[1], 10);
+        const rows = (parsed as { entries: Array<{ values?: Array<Record<string, unknown> & { localeCode?: string; text?: string }> }> }).entries;
+        const row = rows[rowIdx];
+        if (row && Array.isArray(row.values)) {
+          if (applyTranslationToUnityEntryValues(row.values, item.target, { preferMode: 'add-option' })) {
+            updatedAny = true;
+          }
+          continue;
+        }
+      }
+    }
+
+    if (setNestedJsonValue(parsed, item.context, item.target)) {
+      updatedAny = true;
+    }
+  }
+
+  if (hasLanguagesDb && options.addAndSelectVietnamese) {
+    const db = parsed as {
+      languages: Array<Record<string, unknown> & { code?: string; fallbackDisplayName?: string }>;
+    };
+    const res = patchUnityLanguagesDatabase(db, {
+      selectFirst: true,
+      displayLabel: options.spriteFontCharset
+        ? fitTextToSpriteCharset('Tiếng Việt', options.spriteFontCharset)
+        : 'Tiếng Việt',
+    });
+    if (res.updated) {
+      updatedAny = true;
+    }
+  }
+
+  return updatedAny;
+}
+
 async function copyDirFiles(srcDir: string, destDir: string): Promise<void> {
   const entries = await readdir(srcDir, { withFileTypes: true });
   for (const entry of entries) {
@@ -390,6 +513,7 @@ export async function buildLocalizationPackage(
 
   const manifestFiles: PackageManifest['files'] = [];
   let copiedFontName: string | null = null;
+  let unrealPostInstall: PackageManifest['unrealPostInstall'] | undefined;
 
   if (input.fontFilePath && existsSync(input.fontFilePath)) {
     const fStat = await stat(input.fontFilePath);
@@ -940,6 +1064,7 @@ export async function buildLocalizationPackage(
       const patchedPakEntries: Array<{ relPath: string; data: Buffer }> = [];
       const contentBaseDir = await findUnrealContentBaseDir(input.gamePath);
       const relContentBase = relative(input.gamePath, contentBaseDir).replace(/\\/g, '/');
+      const ioStoreInfo = await detectUnrealIoStoreInfo(input.gamePath);
       let detectedPakVersion = 0;
       let baseDefaultEngineText: string | null = null;
       let baseDefaultEnginePath: string | null = null;
@@ -947,6 +1072,7 @@ export async function buildLocalizationPackage(
       let baseUserSettingsText: string | null = null;
       let baseUserSettingsPath: string | null = null;
       let blockedUserSettings = false;
+      let selectedUnrealTargetCulture = 'vi';
 
       for (const [pakRel, innerMap] of unrealPakGroups.entries()) {
         try {
@@ -992,6 +1118,9 @@ export async function buildLocalizationPackage(
           const pakEntryByLower = new Map(
             scan.entries.map((e) => [e.path.toLowerCase(), e]),
           );
+          const hasCompiledUiAssets =
+            ioStoreInfo.hasIoStore ||
+            scan.entries.some((e) => /\.(uasset|uexp)$/i.test(e.path));
 
           for (const [innerName, itemEntries] of innerMap.entries()) {
             const matchedPakEntry = pakEntryByLower.get(innerName.toLowerCase());
@@ -1006,32 +1135,95 @@ export async function buildLocalizationPackage(
                 for (const item of itemEntries) {
                   const m = item.context.match(/UE LocRes \[(.*?)::(.*?)\]$/);
                   if (m) {
-                    let targetText = item.target;
-                    const isLangLabel =
-                      input.addAndSelectVietnamese !== false &&
-                      (item.context.includes('[CHỌN NGÔN NGỮ]') ||
-                        (/^(english|tiếng anh)$/i.test(item.source.trim()) &&
-                          /^(english|tiếng anh)$/i.test(targetText.trim())));
-                    if (isLangLabel) {
-                      targetText = 'Tiếng Việt';
-                    }
-                    transByNsKey.set(`${m[1]}::${m[2]}`, targetText);
+                    transByNsKey.set(`${m[1]}::${m[2]}`, item.target);
                   }
                 }
-                const patchedLocres = patchLocresBuffer(origBuf, transByNsKey);
-                if (patchedLocres.patchedCount > 0) {
-                  patchedPakEntries.push({
-                    relPath: matchedPakEntry.path,
-                    data: patchedLocres.buffer,
-                  });
 
-                  // Nếu bật thêm & chọn Tiếng Việt mặc định: tạo thêm nhánh /vi/Game.locres, cập nhật .locmeta lên đầu và đặt Culture=vi
-                  if (input.addAndSelectVietnamese !== false) {
+                const locFolderPrefix = matchedPakEntry.path
+                  .replace(/\/[^/]+\/[^/]+\.locres$/i, '/')
+                  .toLowerCase();
+                const matchingMeta = scan.entries.find(
+                  (e) =>
+                    e.path.toLowerCase().endsWith('.locmeta') &&
+                    e.path.toLowerCase().startsWith(locFolderPrefix),
+                );
+                let compiledCultures: string[] = [];
+                let origMetaBuf: Buffer | null = null;
+                if (matchingMeta) {
+                  try {
+                    origMetaBuf = await extractUnrealPakEntryData(srcPakPath, matchingMeta);
+                    compiledCultures = parseLocmetaCultures(origMetaBuf)?.compiledCultures ?? [];
+                  } catch {
+                    origMetaBuf = null;
+                  }
+                }
+                const siblingCultures = scan.entries
+                  .filter(
+                    (e) =>
+                      e.path.toLowerCase().startsWith(locFolderPrefix) &&
+                      e.path.toLowerCase().endsWith('.locres'),
+                  )
+                  .map((e) => {
+                    const m = e.path.slice(locFolderPrefix.length).match(/^([^/]+)\//);
+                    return m?.[1] ?? '';
+                  })
+                  .filter(Boolean);
+
+                const uiPlan = detectUnrealLanguageUiPlan({
+                  compiledCultures,
+                  siblingCultures,
+                  hasCompiledUiAssets,
+                });
+
+                const patchedFromOrig = patchLocresBuffer(origBuf, transByNsKey);
+                if (patchedFromOrig.patchedCount > 0) {
+                  if (input.addAndSelectVietnamese === false) {
+                    patchedPakEntries.push({
+                      relPath: matchedPakEntry.path,
+                      data: patchedFromOrig.buffer,
+                    });
+                  } else if (uiPlan.mode === 'replace-last' && uiPlan.replacedCultureCode) {
+                    selectedUnrealTargetCulture = uiPlan.replacedCultureCode;
+                    const lastRelPath = matchedPakEntry.path.replace(
+                      /\/(?:en|en-US|en_US|english)\/([^/]+\.locres)$/i,
+                      `/${uiPlan.replacedCultureCode}/$1`,
+                    );
+                    let lastPatchedBuf = patchedFromOrig.buffer;
+                    if (lastRelPath !== matchedPakEntry.path) {
+                      const lastOrigEntry = pakEntryByLower.get(lastRelPath.toLowerCase());
+                      if (lastOrigEntry) {
+                        try {
+                          const lastOrigBuf = await extractUnrealPakEntryData(
+                            srcPakPath,
+                            lastOrigEntry,
+                          );
+                          const patchedLast = patchLocresBuffer(lastOrigBuf, transByNsKey);
+                          if (patchedLast.patchedCount > 0) {
+                            lastPatchedBuf = patchedLast.buffer;
+                          }
+                        } catch {
+                          // Giữ nguyên buffer đã vá từ bản gốc
+                        }
+                      }
+                    }
+
+                    // Giữ nguyên /en/Game.locres gốc; ghi bản Việt hóa vào ngôn ngữ cuối cùng + /vi/
+                    if (
+                      !patchedPakEntries.some(
+                        (p) => p.relPath.toLowerCase() === lastRelPath.toLowerCase(),
+                      )
+                    ) {
+                      patchedPakEntries.push({
+                        relPath: lastRelPath,
+                        data: lastPatchedBuf,
+                      });
+                    }
                     const viRelPath = matchedPakEntry.path.replace(
                       /\/(?:en|en-US|en_US|english)\/([^/]+\.locres)$/i,
                       '/vi/$1',
                     );
                     if (
+                      viRelPath.toLowerCase() !== lastRelPath.toLowerCase() &&
                       viRelPath !== matchedPakEntry.path &&
                       !patchedPakEntries.some(
                         (p) => p.relPath.toLowerCase() === viRelPath.toLowerCase(),
@@ -1039,37 +1231,47 @@ export async function buildLocalizationPackage(
                     ) {
                       patchedPakEntries.push({
                         relPath: viRelPath,
-                        data: patchedLocres.buffer,
+                        data: lastPatchedBuf,
                       });
                     }
-
-                    // Tự tìm và vá tệp .locmeta tương ứng để bổ sung 'vi' lên đầu danh sách ngôn ngữ
-                    const locFolderPrefix = matchedPakEntry.path
-                      .replace(/\/[^/]+\/[^/]+\.locres$/i, '/')
-                      .toLowerCase();
-                    const matchingMeta = scan.entries.find(
-                      (e) =>
-                        e.path.toLowerCase().endsWith('.locmeta') &&
-                        e.path.toLowerCase().startsWith(locFolderPrefix),
+                  } else {
+                    // Không thay thế Tiếng Anh; tạo thêm nhánh /vi/Game.locres
+                    const viRelPath = matchedPakEntry.path.replace(
+                      /\/(?:en|en-US|en_US|english)\/([^/]+\.locres)$/i,
+                      '/vi/$1',
                     );
+                    const targetRel =
+                      viRelPath !== matchedPakEntry.path ? viRelPath : matchedPakEntry.path;
                     if (
-                      matchingMeta &&
                       !patchedPakEntries.some(
-                        (p) => p.relPath.toLowerCase() === matchingMeta.path.toLowerCase(),
+                        (p) => p.relPath.toLowerCase() === targetRel.toLowerCase(),
                       )
                     ) {
-                      try {
-                        const origMetaBuf = await extractUnrealPakEntryData(srcPakPath, matchingMeta);
-                        const patchedMeta = patchLocmetaBuffer(origMetaBuf, 'vi');
-                        if (patchedMeta.updated) {
-                          patchedPakEntries.push({
-                            relPath: matchingMeta.path,
-                            data: patchedMeta.buffer,
-                          });
-                        }
-                      } catch {
-                        // Bỏ qua nếu .locmeta không đọc được
-                      }
+                      patchedPakEntries.push({
+                        relPath: targetRel,
+                        data: patchedFromOrig.buffer,
+                      });
+                    }
+                  }
+
+                  if (
+                    input.addAndSelectVietnamese !== false &&
+                    matchingMeta &&
+                    origMetaBuf &&
+                    !patchedPakEntries.some(
+                      (p) => p.relPath.toLowerCase() === matchingMeta.path.toLowerCase(),
+                    )
+                  ) {
+                    const priorityList =
+                      uiPlan.mode === 'replace-last' && uiPlan.replacedCultureCode
+                        ? [uiPlan.replacedCultureCode, 'vi']
+                        : ['vi'];
+                    const patchedMeta = patchLocmetaBuffer(origMetaBuf, priorityList);
+                    if (patchedMeta.updated) {
+                      patchedPakEntries.push({
+                        relPath: matchingMeta.path,
+                        data: patchedMeta.buffer,
+                      });
                     }
                   }
                 }
@@ -1174,9 +1376,9 @@ export async function buildLocalizationPackage(
             ];
             if (input.addAndSelectVietnamese !== false) {
               engUpdates.push(
-                { section: 'Internationalization', key: 'Culture', value: 'vi' },
-                { section: 'Internationalization', key: 'Language', value: 'vi' },
-                { section: 'Internationalization', key: 'Locale', value: 'vi' },
+                { section: 'Internationalization', key: 'Culture', value: selectedUnrealTargetCulture },
+                { section: 'Internationalization', key: 'Language', value: selectedUnrealTargetCulture },
+                { section: 'Internationalization', key: 'Locale', value: selectedUnrealTargetCulture },
               );
             }
             patchedPakEntries.push({
@@ -1196,14 +1398,30 @@ export async function buildLocalizationPackage(
             !patchedPakEntries.some((p) => p.relPath.toLowerCase() === settingsIniRel.toLowerCase())
           ) {
             const mergedUserSettings = mergeUnrealIniConfig(baseUserSettingsText, [
-              { section: 'Internationalization', key: 'Language', value: 'vi' },
-              { section: 'Internationalization', key: 'Locale', value: 'vi' },
-              { section: 'Internationalization', key: 'Culture', value: 'vi' },
+              { section: 'Internationalization', key: 'Language', value: selectedUnrealTargetCulture },
+              { section: 'Internationalization', key: 'Locale', value: selectedUnrealTargetCulture },
+              { section: 'Internationalization', key: 'Culture', value: selectedUnrealTargetCulture },
             ]);
             patchedPakEntries.push({
               relPath: settingsIniRel,
               data: Buffer.from(mergedUserSettings, 'utf8'),
             });
+          }
+        }
+
+        if (input.addAndSelectVietnamese !== false) {
+          const projectNames = Array.from(
+            new Set(
+              [iniProjectPrefix, input.gameName.replace(/[^A-Za-z0-9_-]/g, '')]
+                .map((s) => s.trim())
+                .filter(Boolean),
+            ),
+          );
+          if (projectNames.length > 0) {
+            unrealPostInstall = {
+              projectNames,
+              targetCulture: selectedUnrealTargetCulture,
+            };
           }
         }
 
@@ -1232,7 +1450,6 @@ export async function buildLocalizationPackage(
         });
 
         // UE5 bật bUseIoStore=True sẽ từ chối mount .pak nếu thiếu cặp .utoc / .ucas đi kèm ("utoc not found")
-        const ioStoreInfo = await detectUnrealIoStoreInfo(input.gamePath);
         if (ioStoreInfo.hasIoStore) {
           const companion = buildEmptyUnrealUtocBuffer({
             tocVersion: ioStoreInfo.tocVersion,
@@ -1325,43 +1542,12 @@ export async function buildLocalizationPackage(
           if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
             try {
               const jsonObj = JSON.parse(trimmed) as unknown;
-              let updatedJson = false;
-              for (const item of itemEntries) {
-                let nextVal = item.target;
-                if (
-                  input.addAndSelectVietnamese !== false &&
-                  item.context.includes('[CHỌN NGÔN NGỮ') &&
-                  /^(english|tiếng anh)$/i.test(nextVal.trim())
-                ) {
-                  nextVal = 'Tiếng Việt';
-                }
-                if (setNestedJsonValue(jsonObj, item.context, nextVal)) {
-                  updatedJson = true;
-                }
-              }
               if (
-                updatedJson &&
-                input.addAndSelectVietnamese !== false &&
-                jsonObj &&
-                typeof jsonObj === 'object' &&
-                !Array.isArray(jsonObj) &&
-                Array.isArray((jsonObj as { languages?: unknown[] }).languages)
+                patchJsonWithLanguagePolicy(jsonObj, itemEntries, {
+                  addAndSelectVietnamese: input.addAndSelectVietnamese !== false,
+                  fileLower: ta.name.toLowerCase(),
+                })
               ) {
-                const db = jsonObj as {
-                  languages: Array<{ code?: string; fallbackDisplayName?: string }>;
-                };
-                const viIdx = db.languages.findIndex(
-                  (l) =>
-                    l &&
-                    (/^(vi|en)(-|$)/i.test(String(l.code ?? '')) ||
-                      /tiếng việt/i.test(String(l.fallbackDisplayName ?? ''))),
-                );
-                if (viIdx > 0) {
-                  const [viItem] = db.languages.splice(viIdx, 1);
-                  if (viItem) db.languages.unshift(viItem);
-                }
-              }
-              if (updatedJson) {
                 replacements.set(ta.pathId, JSON.stringify(jsonObj));
                 continue;
               }
@@ -1466,26 +1652,13 @@ export async function buildLocalizationPackage(
 
           if (lowerInner.endsWith('.json')) {
             const parsed = JSON.parse(rawText) as unknown;
-            let updatedJson = false;
-            for (const item of fileEntries) {
-              let targetValue = item.target;
-              const isLangSelector =
-                item.context.includes('[CHỌN NGÔN NGỮ') ||
-                (lowerInner.endsWith('languages.json') &&
-                  /^english$/i.test(item.source.trim()));
-
-              if (isLangSelector && /^(english|tiếng anh)$/i.test(targetValue.trim())) {
-                targetValue = 'Tiếng Việt';
-              }
-              if (isLangSelector && spriteFontCharset) {
-                targetValue = fitTextToSpriteCharset(targetValue, spriteFontCharset);
-              }
-
-              if (setNestedJsonValue(parsed, item.context, targetValue)) {
-                updatedJson = true;
-              }
-            }
-            if (updatedJson) {
+            if (
+              patchJsonWithLanguagePolicy(parsed, fileEntries, {
+                addAndSelectVietnamese: input.addAndSelectVietnamese !== false,
+                spriteFontCharset,
+                fileLower: lowerInner,
+              })
+            ) {
               replacements.set(innerPath, Buffer.from(JSON.stringify(parsed), 'utf8'));
             }
           } else if (lowerInner.endsWith('.po')) {
@@ -1539,43 +1712,10 @@ export async function buildLocalizationPackage(
       if (lower.endsWith('.json')) {
         try {
           const parsed = JSON.parse(await readFile(srcPath, 'utf8')) as unknown;
-          let updatedAny = false;
-          for (const item of fileEntries) {
-            let nextVal = item.target;
-            if (
-              input.addAndSelectVietnamese !== false &&
-              (item.context.includes('[CHỌN NGÔN NGỮ') ||
-                (lower.endsWith('languages.json') && /^english$/i.test(item.source.trim()))) &&
-              /^(english|tiếng anh)$/i.test(nextVal.trim())
-            ) {
-              nextVal = 'Tiếng Việt';
-            }
-            if (setNestedJsonValue(parsed, item.context, nextVal)) {
-              updatedAny = true;
-            }
-          }
-          if (
-            updatedAny &&
-            input.addAndSelectVietnamese !== false &&
-            parsed &&
-            typeof parsed === 'object' &&
-            !Array.isArray(parsed) &&
-            Array.isArray((parsed as { languages?: unknown[] }).languages)
-          ) {
-            const db = parsed as {
-              languages: Array<{ code?: string; fallbackDisplayName?: string }>;
-            };
-            const viIdx = db.languages.findIndex(
-              (l) =>
-                l &&
-                (/^(vi|en)(-|$)/i.test(String(l.code ?? '')) ||
-                  /tiếng việt/i.test(String(l.fallbackDisplayName ?? ''))),
-            );
-            if (viIdx > 0) {
-              const [viItem] = db.languages.splice(viIdx, 1);
-              if (viItem) db.languages.unshift(viItem);
-            }
-          }
+          const updatedAny = patchJsonWithLanguagePolicy(parsed, fileEntries, {
+            addAndSelectVietnamese: input.addAndSelectVietnamese !== false,
+            fileLower: lower,
+          });
           if (updatedAny) {
             const destJson = join(payloadDir, relFile);
             await mkdir(dirname(destJson), { recursive: true });
@@ -1986,6 +2126,7 @@ export async function buildLocalizationPackage(
     builtAt,
     releaseNotes: input.releaseNotes,
     files: manifestFiles,
+    ...(unrealPostInstall ? { unrealPostInstall } : {}),
   };
 
   await writeFile(
@@ -2061,6 +2202,34 @@ export async function installLocalizationPackage(params: {
     await copyDirFiles(payloadDir, params.gamePath);
   }
 
+  const savedIniBackups: Array<{ path: string; originalContent: string }> = [];
+  if (manifest.unrealPostInstall?.targetCulture && manifest.unrealPostInstall.projectNames.length > 0) {
+    const iniPaths = findUnrealSavedUserSettingsPaths(manifest.unrealPostInstall.projectNames);
+    for (const iniPath of iniPaths) {
+      try {
+        const originalContent = await readFile(iniPath, 'utf8');
+        const nextContent = mergeUnrealIniConfig(originalContent, [
+          {
+            section: 'Internationalization',
+            key: 'Language',
+            value: manifest.unrealPostInstall.targetCulture,
+          },
+          {
+            section: 'Internationalization',
+            key: 'Locale',
+            value: manifest.unrealPostInstall.targetCulture,
+          },
+        ]);
+        if (nextContent !== originalContent) {
+          savedIniBackups.push({ path: iniPath, originalContent });
+          await writeFile(iniPath, nextContent, 'utf8');
+        }
+      } catch {
+        // Bỏ qua nếu GameUserSettings.ini cục bộ đang bị khóa hoặc không ghi được
+      }
+    }
+  }
+
   const receipt: InstallReceipt = {
     installedAt: new Date().toISOString(),
     packageId: manifest.packageId,
@@ -2070,6 +2239,7 @@ export async function installLocalizationPackage(params: {
       gameRelative: f.gameRelative,
       mode: f.mode,
     })),
+    ...(savedIniBackups.length > 0 ? { savedIniBackups } : {}),
   };
 
   await writeFile(
@@ -2117,6 +2287,19 @@ export async function uninstallLocalizationPackage(params: {
           await copyFile(backupFile, targetPath);
           removedFilesCount += 1;
         }
+      }
+    }
+  }
+
+  // Khôi phục GameUserSettings.ini dưới %LOCALAPPDATA% nếu đã từng chỉnh ngôn ngữ khi cài
+  if (receipt.savedIniBackups?.length) {
+    for (const iniBackup of receipt.savedIniBackups) {
+      try {
+        if (existsSync(iniBackup.path)) {
+          await writeFile(iniBackup.path, iniBackup.originalContent, 'utf8');
+        }
+      } catch {
+        // Bỏ qua nếu tệp cấu hình cục bộ không ghi được
       }
     }
   }

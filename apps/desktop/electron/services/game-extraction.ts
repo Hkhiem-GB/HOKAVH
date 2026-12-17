@@ -30,10 +30,12 @@ import {
   findLooseUnrealFilesByExt,
   getPakFileLabel,
   isPreferredEnglishLocresPath,
+  parseLocmetaCultures,
   parseLocresBuffer,
   readLooseFileBuffer,
   readUnrealPakIndex,
 } from './unreal-assets';
+import { detectUnrealLanguageUiPlan } from './language-ui';
 import { readZipMatchedEntries } from './zip-archive';
 
 export type ExtractScopeInput = {
@@ -1790,8 +1792,12 @@ function extractTextItemsFromJsonContent(
 
           const langBadge = isLanguageSelectorCell
             ? spriteFontLimited
-              ? '[CHỌN NGÔN NGỮ · SpriteFont hạn chế dấu] '
-              : '[CHỌN NGÔN NGỮ] '
+              ? c2Data.length >= 3
+                ? '[CHỌN NGÔN NGỮ · Thay cột cuối -> Tieng Viet] '
+                : '[CHỌN NGÔN NGỮ · SpriteFont hạn chế dấu] '
+              : c2Data.length >= 3
+                ? '[CHỌN NGÔN NGỮ · Giữ Tiếng Anh, thay cột cuối] '
+                : '[CHỌN NGÔN NGỮ] '
             : '';
 
           entries.push({
@@ -2377,6 +2383,16 @@ async function extractUnrealEngineText(
   const pakSummaries: string[] = [];
   const scannedPaks: Array<{ pakPath: string; scan: Awaited<ReturnType<typeof readUnrealPakIndex>> }> =
     [];
+  const compiledCultures: string[] = [];
+  const siblingCultures: string[] = [];
+  let hasCompiledUiAssets = hasIoStore;
+
+  for (const locPath of selectedLoose) {
+    const folderMatch = locPath.replace(/\\/g, '/').match(/\/Localization\/[^/]+\/([^/]+)\/[^/]+\.locres$/i);
+    if (folderMatch?.[1]) {
+      siblingCultures.push(folderMatch[1]);
+    }
+  }
 
   for (const pakPath of pakFiles) {
     const scan = await readUnrealPakIndex(pakPath);
@@ -2388,6 +2404,29 @@ async function extractUnrealEngineText(
 
     const locresEntries = scan.entries.filter((e) => e.path.toLowerCase().endsWith('.locres'));
     const uassetCount = scan.entries.filter((e) => /\.(uasset|uexp)$/i.test(e.path)).length;
+    if (uassetCount > 0) hasCompiledUiAssets = true;
+
+    for (const le of locresEntries) {
+      const m = le.path.match(/\/Localization\/(?!Engine\/)[^/]+\/([^/]+)\/[^/]+\.locres$/i);
+      if (m?.[1]) siblingCultures.push(m[1]);
+    }
+    const locmetaEntry = scan.entries.find(
+      (e) =>
+        e.path.toLowerCase().endsWith('.locmeta') &&
+        !/\/engine\//i.test(e.path) &&
+        !/onlinesubsystem/i.test(e.path),
+    );
+    if (locmetaEntry) {
+      try {
+        const metaBuf = await extractUnrealPakEntryData(pakPath, locmetaEntry);
+        const metaParsed = parseLocmetaCultures(metaBuf);
+        if (metaParsed?.compiledCultures?.length) {
+          compiledCultures.push(...metaParsed.compiledCultures);
+        }
+      } catch {
+        // Bỏ qua nếu .locmeta không đọc được
+      }
+    }
     const codecs = scan.compressionMethods.filter((c) => c && c !== 'None').join(', ') || 'None';
     pakSummaries.push(
       `${basename(pakPath)} (v${scan.version}, ${scan.entries.length} mục, nén: ${codecs}, .locres: ${locresEntries.length}, .uasset/.uexp: ${uassetCount})`,
@@ -2578,12 +2617,24 @@ async function extractUnrealEngineText(
   }
 
   if (entries.length > 0) {
+    const uiPlan = detectUnrealLanguageUiPlan({
+      compiledCultures,
+      siblingCultures,
+      hasCompiledUiAssets,
+    });
+    fileReports.push({
+      file: gamePath,
+      format: 'Giao diện Ngôn ngữ',
+      status: 'ok',
+      extractedCount: 0,
+      message: uiPlan.summary,
+    });
     return {
       entries,
       scannedFiles: allFiles,
       fileReports,
       cancelled: Boolean(signal?.aborted),
-      note: `Đã trích xuất toàn bộ ${entries.length} chuỗi từ ${allFiles.length} nguồn dữ liệu Unreal Engine (.locres / .uasset / .pak / tệp mở).`,
+      note: `Đã trích xuất toàn bộ ${entries.length} chuỗi từ ${allFiles.length} nguồn dữ liệu Unreal Engine. ${uiPlan.summary}`,
     };
   }
 

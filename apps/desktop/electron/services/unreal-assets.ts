@@ -578,13 +578,53 @@ const LOCMETA_MAGIC = Buffer.from([
   0x4f, 0xee, 0x4c, 0xa1, 0x68, 0x48, 0x55, 0x83, 0x6c, 0x4c, 0x46, 0xbd, 0x70, 0xda, 0x50, 0x7c,
 ]);
 
+export type ParsedLocmeta = {
+  version: number;
+  nativeCulture: string;
+  nativeLocRes: string;
+  compiledCultures: string[];
+};
+
+export function parseLocmetaCultures(sourceBuf: Buffer): ParsedLocmeta | null {
+  if (sourceBuf.length < 21 || !sourceBuf.subarray(0, 16).equals(LOCMETA_MAGIC)) {
+    return null;
+  }
+
+  try {
+    const r = new BufReader(sourceBuf);
+    r.offset = 16;
+    const version = r.readU8();
+    const nativeCulture = r.readFString();
+    const nativeLocRes = r.readFString();
+
+    const compiledCultures: string[] = [];
+    if (version >= 1 && r.remaining() >= 4) {
+      const count = r.readI32();
+      if (count >= 0 && count <= 500) {
+        for (let i = 0; i < count && r.remaining() > 0; i += 1) {
+          compiledCultures.push(r.readFString());
+        }
+      }
+    }
+
+    return {
+      version,
+      nativeCulture,
+      nativeLocRes,
+      compiledCultures,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Chèn mã ngôn ngữ (vd 'vi') lên vị trí đầu tiên trong CompiledCultures của tệp .locmeta (UE4/UE5),
- * giúp trò chơi nhận diện 'vi' trong danh sách ngôn ngữ biên dịch và ưu tiên làm lựa chọn đầu.
+ * Chèn một hoặc nhiều mã ngôn ngữ (vd ['vi'] hoặc [lastCulture, 'vi']) lên đầu CompiledCultures của .locmeta (UE4/UE5),
+ * giữ nguyên toàn bộ các ngôn ngữ còn lại (kể cả 'en').
  */
 export function patchLocmetaBuffer(
   sourceBuf: Buffer,
-  cultureCode = 'vi',
+  priorityCultures: string | string[] = 'vi',
 ): { buffer: Buffer; updated: boolean } {
   if (sourceBuf.length < 21 || !sourceBuf.subarray(0, 16).equals(LOCMETA_MAGIC)) {
     return { buffer: sourceBuf, updated: false };
@@ -608,9 +648,22 @@ export function patchLocmetaBuffer(
     }
     const trailingBytes = r.remaining() > 0 ? sourceBuf.subarray(r.offset) : Buffer.alloc(0);
 
+    const priorityList = (Array.isArray(priorityCultures) ? priorityCultures : [priorityCultures])
+      .map((c) => c.trim())
+      .filter(Boolean);
+    const dedupedPriority: string[] = [];
+    const priorityLower = new Set<string>();
+    for (const c of priorityList) {
+      const low = c.toLowerCase();
+      if (!priorityLower.has(low)) {
+        priorityLower.add(low);
+        dedupedPriority.push(c);
+      }
+    }
+
     const nextCultures = [
-      cultureCode,
-      ...compiledCultures.filter((c) => c.toLowerCase() !== cultureCode.toLowerCase()),
+      ...dedupedPriority,
+      ...compiledCultures.filter((c) => !priorityLower.has(c.toLowerCase())),
     ];
 
     const parts: Buffer[] = [Buffer.from(sourceBuf.subarray(0, 17))];
