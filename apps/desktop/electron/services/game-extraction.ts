@@ -2353,10 +2353,15 @@ async function extractUnrealEngineText(
       let added = false;
       for (const item of parsed.entries) {
         if (!shouldKeepText(item.text, skipEmptyOrNumeric)) continue;
+        const isLangOption =
+          item.text.trim().toLowerCase() === 'english' &&
+          /(?:lang|language|locale|culture|settings)/i.test(`${item.namespace}.${item.key}`);
         entries.push({
           id: randomUUID(),
           file: rel,
-          context: `UE LocRes [${item.namespace}::${item.key}]`,
+          context: isLangOption
+            ? `[CHỌN NGÔN NGỮ] UE LocRes [${item.namespace}::${item.key}]`
+            : `UE LocRes [${item.namespace}::${item.key}]`,
           source: item.text,
         });
         added = true;
@@ -2406,10 +2411,15 @@ async function extractUnrealEngineText(
         let added = false;
         for (const item of parsed.entries) {
           if (!shouldKeepText(item.text, skipEmptyOrNumeric)) continue;
+          const isLangOption =
+            item.text.trim().toLowerCase() === 'english' &&
+            /(?:lang|language|locale|culture|settings)/i.test(`${item.namespace}.${item.key}`);
           entries.push({
             id: randomUUID(),
             file: fileLabel,
-            context: `UE LocRes [${item.namespace}::${item.key}]`,
+            context: isLangOption
+              ? `[CHỌN NGÔN NGỮ] UE LocRes [${item.namespace}::${item.key}]`
+              : `UE LocRes [${item.namespace}::${item.key}]`,
             source: item.text,
           });
           added = true;

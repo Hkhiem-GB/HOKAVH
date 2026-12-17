@@ -71,8 +71,11 @@ pub fn render_badge_bitmap(text: &str, font_height: i32) -> Option<BadgeBitmap> 
         );
     }
 
-    let width = ((calc_rect.right - calc_rect.left).max(160) + 32) as u32;
-    let height = ((calc_rect.bottom - calc_rect.top).max(22) + 16) as u32;
+    let text_w = (calc_rect.right - calc_rect.left).max(120);
+    let left_pad = 32i32; // Dành chỗ cho chấm tròn trạng thái #E5484D bên trái
+    let right_pad = 18i32;
+    let width = (text_w + left_pad + right_pad) as u32;
+    let height = ((calc_rect.bottom - calc_rect.top).max(20) + 18) as u32;
 
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -108,15 +111,15 @@ pub fn render_badge_bitmap(text: &str, font_height: i32) -> Option<BadgeBitmap> 
     pixel_slice.fill(0);
 
     let mut draw_rect = RECT {
-        left: 0,
+        left: left_pad,
         top: 0,
-        right: width as i32,
+        right: (width as i32) - right_pad,
         bottom: height as i32,
     };
 
     unsafe {
         SetBkMode(hdc, TRANSPARENT as i32);
-        SetTextColor(hdc, 0x00FFFFFF); // Trắng tinh trên nền đen để lấy mask độ sáng chữ
+        SetTextColor(hdc, 0x00FFFFFF);
         DrawTextW(
             hdc,
             text_wide.as_ptr(),
@@ -126,40 +129,101 @@ pub fn render_badge_bitmap(text: &str, font_height: i32) -> Option<BadgeBitmap> 
         );
     }
 
-    // Chuyển mask chữ trắng/đen thành badge nền tối #111318, viền đỏ #E5484D và chữ #F3F4F6
+    // Dựng badge viên thuốc bo góc mềm mại: nền gradient tối, viền ánh hồng nhẹ + chấm đỏ phát sáng bên trái
     let mut out = vec![0u8; total_pixels * 4];
-    for y in 0..height {
-        for x in 0..width {
-            let idx = ((y * width + x) * 4) as usize;
-            let b = pixel_slice[idx] as u32;
-            let g = pixel_slice[idx + 1] as u32;
-            let r = pixel_slice[idx + 2] as u32;
-            let text_alpha = r.max(g).max(b); // 0..255
+    let fw = width as f32;
+    let fh = height as f32;
+    let radius = (fh * 0.48).min(14.0);
+    let half_w = fw * 0.5 - 0.5;
+    let half_h = fh * 0.5 - 0.5;
+    let dot_cx = 17.5f32;
+    let dot_cy = fh * 0.5;
 
-            let is_border = x == 0 || y == 0 || x == width - 1 || y == height - 1;
-            if is_border {
-                // Viền #E5484D với alpha 220
-                out[idx] = 0x4D;     // B
-                out[idx + 1] = 0x48; // G
-                out[idx + 2] = 0xE5; // R
-                out[idx + 3] = 220;  // A
-            } else if text_alpha > 0 {
-                // Trộn chữ #F3F4F6 lên nền #111318
-                let inv = 255 - text_alpha;
-                let out_r = (0x11 * inv + 0xF3 * text_alpha) / 255;
-                let out_g = (0x13 * inv + 0xF4 * text_alpha) / 255;
-                let out_b = (0x18 * inv + 0xF6 * text_alpha) / 255;
-                out[idx] = out_b as u8;
-                out[idx + 1] = out_g as u8;
-                out[idx + 2] = out_r as u8;
-                out[idx + 3] = 240;
-            } else {
-                // Nền tối #111318 bán trong suốt
-                out[idx] = 0x18;
-                out[idx + 1] = 0x13;
-                out[idx + 2] = 0x11;
-                out[idx + 3] = 216;
+    for y in 0..height {
+        let fy = y as f32 + 0.5;
+        let t_y = (fy / fh).clamp(0.0, 1.0);
+        // Gradient dọc từ #19202E xuống #0E121B
+        let bg_r = 25.0 + (14.0 - 25.0) * t_y;
+        let bg_g = 32.0 + (18.0 - 32.0) * t_y;
+        let bg_b = 46.0 + (27.0 - 46.0) * t_y;
+
+        for x in 0..width {
+            let fx = x as f32 + 0.5;
+            let idx = ((y * width + x) * 4) as usize;
+
+            // Khoảng cách SDF tới hình bo tròn
+            let qx = (fx - fw * 0.5).abs() - (half_w - radius);
+            let qy = (fy - fh * 0.5).abs() - (half_h - radius);
+            let ox = qx.max(0.0);
+            let oy = qy.max(0.0);
+            let dist = (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - radius;
+
+            let shape_cov = (0.5 - dist).clamp(0.0, 1.0);
+            if shape_cov <= 0.001 {
+                continue;
             }
+
+            // Viền ngoài tinh tế 1.25px (#E5484D nhẹ ở cạnh)
+            let border_cov = if dist > -1.35 && dist <= 0.45 {
+                ((dist + 1.35) / 1.35).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
+            let mut cur_r = bg_r;
+            let mut cur_g = bg_g;
+            let mut cur_b = bg_b;
+
+            // Ánh sáng nhẹ trên viền trên
+            if dist > -2.2 && dist <= -0.9 && t_y < 0.35 {
+                cur_r += 16.0;
+                cur_g += 20.0;
+                cur_b += 28.0;
+            }
+
+            // Chấm tròn trạng thái #F0585D + quầng sáng dịu
+            let dx = fx - dot_cx;
+            let dy = fy - dot_cy;
+            let d_dot = (dx * dx + dy * dy).sqrt();
+            if d_dot < 7.5 {
+                let glow = ((7.5 - d_dot) / 7.5).powf(2.0) * 0.35;
+                cur_r = cur_r * (1.0 - glow) + 229.0 * glow;
+                cur_g = cur_g * (1.0 - glow) + 72.0 * glow;
+                cur_b = cur_b * (1.0 - glow) + 77.0 * glow;
+            }
+            if d_dot < 4.1 {
+                let dot_cov = (4.1 - d_dot).clamp(0.0, 1.0);
+                cur_r = cur_r * (1.0 - dot_cov) + 242.0 * dot_cov;
+                cur_g = cur_g * (1.0 - dot_cov) + 86.0 * dot_cov;
+                cur_b = cur_b * (1.0 - dot_cov) + 92.0 * dot_cov;
+            }
+
+            // Trộn viền đỏ dịu
+            if border_cov > 0.0 {
+                let b_blend = border_cov * 0.72;
+                cur_r = cur_r * (1.0 - b_blend) + 229.0 * b_blend;
+                cur_g = cur_g * (1.0 - b_blend) + 76.0 * b_blend;
+                cur_b = cur_b * (1.0 - b_blend) + 84.0 * b_blend;
+            }
+
+            // Trộn chữ #F5F7FA lên trên
+            let tr = pixel_slice[idx + 2] as f32;
+            let tg = pixel_slice[idx + 1] as f32;
+            let tb = pixel_slice[idx] as f32;
+            let text_alpha = (tr.max(tg).max(tb) / 255.0).clamp(0.0, 1.0);
+            if text_alpha > 0.0 {
+                cur_r = cur_r * (1.0 - text_alpha) + 245.0 * text_alpha;
+                cur_g = cur_g * (1.0 - text_alpha) + 247.0 * text_alpha;
+                cur_b = cur_b * (1.0 - text_alpha) + 250.0 * text_alpha;
+            }
+
+            let base_alpha = 224.0 + text_alpha * 28.0 + border_cov * 16.0;
+            let final_alpha = (base_alpha.min(252.0) * shape_cov).round().clamp(0.0, 255.0) as u8;
+
+            out[idx] = cur_b.round().clamp(0.0, 255.0) as u8;
+            out[idx + 1] = cur_g.round().clamp(0.0, 255.0) as u8;
+            out[idx + 2] = cur_r.round().clamp(0.0, 255.0) as u8;
+            out[idx + 3] = final_alpha;
         }
     }
 

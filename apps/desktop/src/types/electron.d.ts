@@ -274,6 +274,7 @@ declare global {
         version: string;
         releaseNotes: string;
         preferSafeMod: boolean;
+        addAndSelectVietnamese?: boolean;
         showCreditsBanner?: boolean;
         appendTitleCredit?: boolean;
         creditsText?: string;

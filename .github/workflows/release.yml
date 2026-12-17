@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Phiên bản phát hành (ví dụ: v1.3.1)'
+        description: 'Phiên bản phát hành (ví dụ: v1.3.2)'
         required: false
-        default: 'v1.3.1'
+        default: 'v1.3.2'
 
 permissions:
   contents: write

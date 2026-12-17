@@ -44,9 +44,10 @@ export default function PackagingPage({
   const activeProject = projects.find((project) => project.id === activeProjectId) ?? projects[0];
   const [packageVersion, setPackageVersion] = useState('1.0.0');
   const [preferSafeMod, setPreferSafeMod] = useState(settings.preferModPatchMode);
+  const [addAndSelectVietnamese, setAddAndSelectVietnamese] = useState(true);
   const [showCreditsBanner, setShowCreditsBanner] = useState(true);
   const [appendTitleCredit, setAppendTitleCredit] = useState(true);
-  const [useDirectXOverlay, setUseDirectXOverlay] = useState(false);
+  const [useDirectXOverlay, setUseDirectXOverlay] = useState(true);
   const [overlayProxyName, setOverlayProxyName] = useState<'version.dll' | 'dxgi.dll'>(
     'version.dll',
   );
@@ -275,6 +276,7 @@ export default function PackagingPage({
         version: packageVersion.trim() || '1.0.0',
         releaseNotes: releaseNotes.trim(),
         preferSafeMod,
+        addAndSelectVietnamese,
         showCreditsBanner,
         appendTitleCredit,
         creditsText: creditsText.trim() || 'Việt hóa bởi HOKAVH',
@@ -481,6 +483,26 @@ export default function PackagingPage({
                   <label className="workspace-check-item">
                     <input
                       type="checkbox"
+                      checked={addAndSelectVietnamese}
+                      onChange={(event) => setAddAndSelectVietnamese(event.target.checked)}
+                    />
+                    <div>
+                      <strong>
+                        Thêm tùy chọn “Tiếng Việt” vào menu & tự chọn Tiếng Việt đầu tiên khi vào game
+                      </strong>
+                      <p>
+                        Tự động chèn “Tiếng Việt” lên đầu danh sách ngôn ngữ (Ren’Py, Unreal
+                        .locmeta, Unity, Construct/NW.js) và đặt làm ngôn ngữ mặc định ngay lần mở
+                        game đầu tiên.
+                      </p>
+                    </div>
+                  </label>
+                </div>
+
+                <div className="workspace-field full">
+                  <label className="workspace-check-item">
+                    <input
+                      type="checkbox"
                       checked={showCreditsBanner}
                       onChange={(event) => setShowCreditsBanner(event.target.checked)}
                     />
@@ -530,7 +552,7 @@ export default function PackagingPage({
                           gap: 8,
                         }}
                       >
-                        <strong>Chèn Overlay DirectX toàn cục (DLL Rust cho mọi engine)</strong>
+                        <strong>Chèn Overlay DirectX toàn cục (Mặc định luôn bật · DLL Rust)</strong>
                         {antiCheatBlocked ? (
                           <Badge variant="warning">Đã khóa (Có Anti-Cheat)</Badge>
                         ) : (
@@ -541,8 +563,8 @@ export default function PackagingPage({
                       </div>
                       <p>
                         {antiCheatBlocked
-                          ? `Phát hiện ${liveAntiCheat?.systems.join(', ')} trong thư mục game. HOKAVH đã khóa tùy chọn Proxy DLL để bảo vệ tài khoản khi chơi Multiplayer.`
-                          : 'Chép Proxy DLL vào thư mục game để vẽ overlay tiếng Việt (Shift+V để bật/tắt). Chỉ dùng cho game offline, không dùng cho game có Anti-Cheat.'}
+                          ? `Phát hiện ${liveAntiCheat?.systems.join(', ')} trong thư mục game. HOKAVH đã tự động khóa Proxy DLL để bảo vệ tài khoản Multiplayer.`
+                          : 'Tự động tích sẵn để mọi bản Việt hóa đều có overlay đẹp (Shift+V để bật/tắt).'}
                       </p>
                     </div>
                   </label>

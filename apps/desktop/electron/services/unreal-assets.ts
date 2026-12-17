@@ -574,6 +574,66 @@ export function patchLocresBuffer(
   };
 }
 
+const LOCMETA_MAGIC = Buffer.from([
+  0x4f, 0xee, 0x4c, 0xa1, 0x68, 0x48, 0x55, 0x83, 0x6c, 0x4c, 0x46, 0xbd, 0x70, 0xda, 0x50, 0x7c,
+]);
+
+/**
+ * Chèn mã ngôn ngữ (vd 'vi') lên vị trí đầu tiên trong CompiledCultures của tệp .locmeta (UE4/UE5),
+ * giúp trò chơi nhận diện 'vi' trong danh sách ngôn ngữ biên dịch và ưu tiên làm lựa chọn đầu.
+ */
+export function patchLocmetaBuffer(
+  sourceBuf: Buffer,
+  cultureCode = 'vi',
+): { buffer: Buffer; updated: boolean } {
+  if (sourceBuf.length < 21 || !sourceBuf.subarray(0, 16).equals(LOCMETA_MAGIC)) {
+    return { buffer: sourceBuf, updated: false };
+  }
+
+  try {
+    const r = new BufReader(sourceBuf);
+    r.offset = 16;
+    const version = r.readU8();
+    const nativeCulture = r.readFString();
+    const nativeLocRes = r.readFString();
+
+    const compiledCultures: string[] = [];
+    if (version >= 1 && r.remaining() >= 4) {
+      const count = r.readI32();
+      if (count >= 0 && count <= 500) {
+        for (let i = 0; i < count && r.remaining() > 0; i += 1) {
+          compiledCultures.push(r.readFString());
+        }
+      }
+    }
+    const trailingBytes = r.remaining() > 0 ? sourceBuf.subarray(r.offset) : Buffer.alloc(0);
+
+    const nextCultures = [
+      cultureCode,
+      ...compiledCultures.filter((c) => c.toLowerCase() !== cultureCode.toLowerCase()),
+    ];
+
+    const parts: Buffer[] = [Buffer.from(sourceBuf.subarray(0, 17))];
+    parts.push(writeFString(nativeCulture));
+    parts.push(writeFString(nativeLocRes));
+    if (version >= 1) {
+      const countBuf = Buffer.alloc(4);
+      countBuf.writeInt32LE(nextCultures.length, 0);
+      parts.push(countBuf);
+      for (const c of nextCultures) {
+        parts.push(writeFString(c));
+      }
+    }
+    if (trailingBytes.length > 0) {
+      parts.push(trailingBytes);
+    }
+
+    return { buffer: Buffer.concat(parts), updated: true };
+  } catch {
+    return { buffer: sourceBuf, updated: false };
+  }
+}
+
 function readLegacyPakEntry(
   reader: BufReader,
   version: number,

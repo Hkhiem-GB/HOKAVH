@@ -4,11 +4,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::core::BOOL;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC,
-    ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor, DT_CALCRECT, DT_CENTER,
-    DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
@@ -16,14 +15,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, GetForegroundWindow,
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, KillTimer, PeekMessageW,
-    PostQuitMessage, RegisterClassExW, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
-    ShowWindow, TranslateMessage, HWND_TOPMOST, LWA_ALPHA, MSG, PM_REMOVE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_TIMER,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    PostQuitMessage, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+    UpdateLayeredWindow, HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DESTROY, WM_ERASEBKGND, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::bitmap::create_segoe_font;
+use crate::bitmap::render_badge_bitmap;
 use crate::config::{load_overlay_config, to_wide_null};
 use crate::dx11_hook::DX11_PRESENT_COUNT;
 
@@ -83,8 +81,6 @@ fn find_game_window(overlay_hwnd: HWND) -> Option<HWND> {
 }
 
 struct OverlayWindowState {
-    text_wide: Vec<u16>,
-    font: *mut c_void,
     width: i32,
     height: i32,
     splash_seconds: f32,
@@ -97,26 +93,75 @@ struct OverlayWindowState {
 static OVERLAY_STATE_PTR: AtomicUsize = AtomicUsize::new(0);
 static FALLBACK_STARTED: AtomicBool = AtomicBool::new(false);
 
-fn measure_pill_size(text_wide: &[u16], font: *mut c_void) -> (i32, i32) {
-    let hdc = unsafe { GetDC(null_mut()) };
-    let mut rect = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
+fn apply_per_pixel_badge(hwnd: HWND, credits_text: &str) -> (i32, i32) {
+    let Some(badge) = render_badge_bitmap(credits_text, -15) else {
+        return (220, 38);
     };
-    if !hdc.is_null() {
-        let old_font = unsafe { SelectObject(hdc, font) };
-        let text_len = text_wide.len().saturating_sub(1) as i32;
+    let w = badge.width as i32;
+    let h = badge.height as i32;
+    let hdc = unsafe { CreateCompatibleDC(null_mut()) };
+    if hdc.is_null() {
+        return (w, h);
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [Default::default()],
+    };
+
+    let mut bits_ptr: *mut c_void = null_mut();
+    let dib = unsafe { CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, null_mut(), 0) };
+    if !dib.is_null() && !bits_ptr.is_null() {
+        let old_bmp = unsafe { SelectObject(hdc, dib) };
+        let total = (badge.width * badge.height) as usize;
+        let dst = unsafe { std::slice::from_raw_parts_mut(bits_ptr as *mut u8, total * 4) };
+        for i in 0..total {
+            let p = i * 4;
+            let a = badge.bgra_pixels[p + 3] as u32;
+            dst[p] = ((badge.bgra_pixels[p] as u32 * a) / 255) as u8;
+            dst[p + 1] = ((badge.bgra_pixels[p + 1] as u32 * a) / 255) as u8;
+            dst[p + 2] = ((badge.bgra_pixels[p + 2] as u32 * a) / 255) as u8;
+            dst[p + 3] = a as u8;
+        }
+        let dst_pt = POINT { x: 0, y: 0 };
+        let src_pt = POINT { x: 0, y: 0 };
+        let sz = SIZE { cx: w, cy: h };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
         unsafe {
-            DrawTextW(hdc, text_wide.as_ptr(), text_len, &mut rect, DT_CALCRECT | DT_SINGLELINE);
-            SelectObject(hdc, old_font);
-            ReleaseDC(null_mut(), hdc);
+            UpdateLayeredWindow(
+                hwnd,
+                null_mut(),
+                &dst_pt,
+                &sz,
+                hdc,
+                &src_pt,
+                0,
+                &blend,
+                ULW_ALPHA,
+            );
+            SelectObject(hdc, old_bmp);
+            DeleteObject(dib);
         }
     }
-    let width = (rect.right - rect.left).max(160) + 32;
-    let height = (rect.bottom - rect.top).max(22) + 16;
-    (width, height)
+    unsafe { DeleteDC(hdc) };
+    (w, h)
 }
 
 unsafe extern "system" fn overlay_wnd_proc(
@@ -127,48 +172,6 @@ unsafe extern "system" fn overlay_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1,
-        WM_PAINT => {
-            let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
-            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            let state_ptr = OVERLAY_STATE_PTR.load(Ordering::Acquire) as *mut OverlayWindowState;
-            if !hdc.is_null() && !state_ptr.is_null() {
-                let state = unsafe { &*state_ptr };
-                let mut client = RECT {
-                    left: 0,
-                    top: 0,
-                    right: state.width,
-                    bottom: state.height,
-                };
-
-                let bg_brush = unsafe { CreateSolidBrush(0x00181311) };
-                let border_pen = unsafe { CreatePen(PS_SOLID as i32, 1, 0x004D48E5) };
-                unsafe {
-                    FillRect(hdc, &client, bg_brush);
-                    let old_brush = SelectObject(hdc, bg_brush);
-                    let old_pen = SelectObject(hdc, border_pen);
-                    RoundRect(hdc, 0, 0, state.width, state.height, 8, 8);
-                    SelectObject(hdc, old_pen);
-                    SelectObject(hdc, old_brush);
-                    DeleteObject(border_pen);
-                    DeleteObject(bg_brush);
-
-                    SetBkMode(hdc, TRANSPARENT as i32);
-                    SetTextColor(hdc, 0x00F6F4F3);
-                    let old_font = SelectObject(hdc, state.font);
-                    let text_len = state.text_wide.len().saturating_sub(1) as i32;
-                    DrawTextW(
-                        hdc,
-                        state.text_wide.as_ptr(),
-                        text_len,
-                        &mut client,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                    );
-                    SelectObject(hdc, old_font);
-                }
-            }
-            unsafe { EndPaint(hwnd, &ps) };
-            0
-        }
         WM_TIMER => {
             // Chỉ ẩn cửa sổ Win32 dự phòng nếu hook DirectX 11 đã thực sự vẽ khung hình trên SwapChain
             if DX11_PRESENT_COUNT.load(Ordering::Acquire) > 0 {
@@ -264,13 +267,12 @@ pub fn run_win32_fallback_loop() {
     }
 
     let config = load_overlay_config();
-    let text_wide = to_wide_null(&config.credits_text);
-    let font = create_segoe_font(-15);
-    let (width, height) = measure_pill_size(&text_wide, font);
+    let badge_preview = render_badge_bitmap(&config.credits_text, -15);
+    let width = badge_preview.as_ref().map(|b| b.width as i32).unwrap_or(220);
+    let height = badge_preview.as_ref().map(|b| b.height as i32).unwrap_or(38);
+    drop(badge_preview);
 
     let state = Box::new(OverlayWindowState {
-        text_wide,
-        font,
         width,
         height,
         splash_seconds: config.splash_seconds,
@@ -323,8 +325,16 @@ pub fn run_win32_fallback_loop() {
         return;
     }
 
+    let (real_w, real_h) = apply_per_pixel_badge(hwnd, &config.credits_text);
+    let state_ptr = OVERLAY_STATE_PTR.load(Ordering::Acquire) as *mut OverlayWindowState;
+    if !state_ptr.is_null() {
+        unsafe {
+            (*state_ptr).width = real_w;
+            (*state_ptr).height = real_h;
+        }
+    }
+
     unsafe {
-        SetLayeredWindowAttributes(hwnd, 0, 228, LWA_ALPHA);
         SetTimer(hwnd, 1, 100, None);
     }
 

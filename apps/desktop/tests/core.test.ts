@@ -23,6 +23,7 @@ import {
   buildUncompressedUnrealPakBuffer,
   extractUnrealPakEntryData,
   parseLocresBuffer,
+  patchLocmetaBuffer,
   readUnrealPakIndex,
 } from '../electron/services/unreal-assets';
 import type { TranslationEntry } from '../src/types/workspace';
@@ -301,6 +302,16 @@ test('Unreal Pak v11 (UE5) and v8 (UE4) builders round-trip LocRes files accurat
       assert.ok(parsed);
       assert.equal(parsed.entries[0]?.text, 'Vào Trận');
     }
+
+    // Kiểm tra thêm hàm vá .locmeta đưa 'vi' lên đầu danh sách ngôn ngữ biên dịch
+    const locmetaHex =
+      '4fee4ca1684855836c4c46bd70da507c0203000000656e000f000000656e2f47616d652e6c6f63726573000200000003000000656e00030000006a610000000000';
+    const origMeta = Buffer.from(locmetaHex, 'hex');
+    const patchedMeta = patchLocmetaBuffer(origMeta, 'vi');
+    assert.equal(patchedMeta.updated, true);
+    assert.ok(patchedMeta.buffer.includes(Buffer.from('vi\0', 'utf8')));
+    // 'vi' xuất hiện trước 'en' trong bảng CompiledCultures
+    assert.ok(patchedMeta.buffer.indexOf('vi\0') < patchedMeta.buffer.lastIndexOf('en\0'));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

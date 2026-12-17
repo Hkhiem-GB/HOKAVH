@@ -14,6 +14,7 @@ import {
   buildUncompressedUnrealPakBuffer,
   extractUnrealPakEntryData,
   findUnrealContentBaseDir,
+  patchLocmetaBuffer,
   patchLocresBuffer,
   readUnrealPakIndex,
 } from './unreal-assets';
@@ -37,6 +38,7 @@ export type BuildPackageInput = {
   version: string;
   releaseNotes: string;
   preferSafeMod: boolean;
+  addAndSelectVietnamese?: boolean;
   showCreditsBanner?: boolean;
   appendTitleCredit?: boolean;
   creditsText?: string;
@@ -429,11 +431,23 @@ export async function buildLocalizationPackage(
       mode: 'add',
     });
 
-    const initLines = [
-      '# Tự động kích hoạt ngôn ngữ Tiếng Việt do HOKAVH cài đặt',
-      'init 999 python:',
-      '    config.language = "vietnamese"',
-    ];
+    const initLines =
+      input.addAndSelectVietnamese !== false
+        ? [
+            '# Tự động thêm & kích hoạt ngôn ngữ Tiếng Việt đầu tiên do HOKAVH cài đặt',
+            'init -1 python:',
+            '    config.default_language = "vietnamese"',
+            'init 999 python:',
+            '    config.language = "vietnamese"',
+            '    if getattr(persistent, "_hokavh_lang_initialized", None) != True:',
+            '        preferences.language = "vietnamese"',
+            '        persistent._hokavh_lang_initialized = True',
+          ]
+        : [
+            '# HOKAVH khởi tạo ngôn ngữ Tiếng Việt',
+            'init 999 python:',
+            '    config.language = "vietnamese"',
+          ];
 
     if (copiedFontName) {
       const fontRel = `game/tl/vietnamese/fonts/${copiedFontName}`;
@@ -949,9 +963,18 @@ export async function buildLocalizationPackage(
               if (lowerInner.endsWith('.locres')) {
                 const transByNsKey = new Map<string, string>();
                 for (const item of itemEntries) {
-                  const m = item.context.match(/^UE LocRes \[(.*?)::(.*?)\]$/);
+                  const m = item.context.match(/UE LocRes \[(.*?)::(.*?)\]$/);
                   if (m) {
-                    transByNsKey.set(`${m[1]}::${m[2]}`, item.target);
+                    let targetText = item.target;
+                    const isLangLabel =
+                      input.addAndSelectVietnamese !== false &&
+                      (item.context.includes('[CHỌN NGÔN NGỮ]') ||
+                        (/^(english|tiếng anh)$/i.test(item.source.trim()) &&
+                          /^(english|tiếng anh)$/i.test(targetText.trim())));
+                    if (isLangLabel) {
+                      targetText = 'Tiếng Việt';
+                    }
+                    transByNsKey.set(`${m[1]}::${m[2]}`, targetText);
                   }
                 }
                 const patchedLocres = patchLocresBuffer(origBuf, transByNsKey);
@@ -960,6 +983,54 @@ export async function buildLocalizationPackage(
                     relPath: matchedPakEntry.path,
                     data: patchedLocres.buffer,
                   });
+
+                  // Nếu bật thêm & chọn Tiếng Việt mặc định: tạo thêm nhánh /vi/Game.locres, cập nhật .locmeta lên đầu và đặt Culture=vi
+                  if (input.addAndSelectVietnamese !== false) {
+                    const viRelPath = matchedPakEntry.path.replace(
+                      /\/(?:en|en-US|en_US|english)\/([^/]+\.locres)$/i,
+                      '/vi/$1',
+                    );
+                    if (
+                      viRelPath !== matchedPakEntry.path &&
+                      !patchedPakEntries.some(
+                        (p) => p.relPath.toLowerCase() === viRelPath.toLowerCase(),
+                      )
+                    ) {
+                      patchedPakEntries.push({
+                        relPath: viRelPath,
+                        data: patchedLocres.buffer,
+                      });
+                    }
+
+                    // Tự tìm và vá tệp .locmeta tương ứng để bổ sung 'vi' lên đầu danh sách ngôn ngữ
+                    const locFolderPrefix = matchedPakEntry.path
+                      .replace(/\/[^/]+\/[^/]+\.locres$/i, '/')
+                      .toLowerCase();
+                    const matchingMeta = scan.entries.find(
+                      (e) =>
+                        e.path.toLowerCase().endsWith('.locmeta') &&
+                        e.path.toLowerCase().startsWith(locFolderPrefix),
+                    );
+                    if (
+                      matchingMeta &&
+                      !patchedPakEntries.some(
+                        (p) => p.relPath.toLowerCase() === matchingMeta.path.toLowerCase(),
+                      )
+                    ) {
+                      try {
+                        const origMetaBuf = await extractUnrealPakEntryData(srcPakPath, matchingMeta);
+                        const patchedMeta = patchLocmetaBuffer(origMetaBuf, 'vi');
+                        if (patchedMeta.updated) {
+                          patchedPakEntries.push({
+                            relPath: matchingMeta.path,
+                            data: patchedMeta.buffer,
+                          });
+                        }
+                      } catch {
+                        // Bỏ qua nếu .locmeta không đọc được
+                      }
+                    }
+                  }
                 }
               } else if (lowerInner.endsWith('.json')) {
                 const parsed = JSON.parse(origBuf.toString('utf8')) as unknown;
@@ -1028,6 +1099,20 @@ export async function buildLocalizationPackage(
       }
 
       if (patchedPakEntries.length > 0) {
+        if (input.addAndSelectVietnamese !== false) {
+          const settingsIniRel = relContentBase
+            ? `${relContentBase}/Config/DefaultGameUserSettings.ini`
+            : 'Config/DefaultGameUserSettings.ini';
+          if (
+            !patchedPakEntries.some((p) => p.relPath.toLowerCase() === settingsIniRel.toLowerCase())
+          ) {
+            patchedPakEntries.push({
+              relPath: settingsIniRel,
+              data: Buffer.from('[Internationalization]\r\nCulture=vi\r\n', 'utf8'),
+            });
+          }
+        }
+
         // Đặt trực tiếp trong Content/Paks/*_P.pak để mọi bản Unreal Engine 4/5 (kể cả game không quét ~mods) tự động nạp ưu tiên cao hơn gói gốc
         const modPakRel = relContentBase
           ? `${relContentBase}/Content/Paks/HOKAVH_Vi_999_P.pak`
@@ -1115,8 +1200,38 @@ export async function buildLocalizationPackage(
               const jsonObj = JSON.parse(trimmed) as unknown;
               let updatedJson = false;
               for (const item of itemEntries) {
-                if (setNestedJsonValue(jsonObj, item.context, item.target)) {
+                let nextVal = item.target;
+                if (
+                  input.addAndSelectVietnamese !== false &&
+                  item.context.includes('[CHỌN NGÔN NGỮ') &&
+                  /^(english|tiếng anh)$/i.test(nextVal.trim())
+                ) {
+                  nextVal = 'Tiếng Việt';
+                }
+                if (setNestedJsonValue(jsonObj, item.context, nextVal)) {
                   updatedJson = true;
+                }
+              }
+              if (
+                updatedJson &&
+                input.addAndSelectVietnamese !== false &&
+                jsonObj &&
+                typeof jsonObj === 'object' &&
+                !Array.isArray(jsonObj) &&
+                Array.isArray((jsonObj as { languages?: unknown[] }).languages)
+              ) {
+                const db = jsonObj as {
+                  languages: Array<{ code?: string; fallbackDisplayName?: string }>;
+                };
+                const viIdx = db.languages.findIndex(
+                  (l) =>
+                    l &&
+                    (/^(vi|en)(-|$)/i.test(String(l.code ?? '')) ||
+                      /tiếng việt/i.test(String(l.fallbackDisplayName ?? ''))),
+                );
+                if (viIdx > 0) {
+                  const [viItem] = db.languages.splice(viIdx, 1);
+                  if (viItem) db.languages.unshift(viItem);
                 }
               }
               if (updatedJson) {
@@ -1299,8 +1414,39 @@ export async function buildLocalizationPackage(
           const parsed = JSON.parse(await readFile(srcPath, 'utf8')) as unknown;
           let updatedAny = false;
           for (const item of fileEntries) {
-            if (setNestedJsonValue(parsed, item.context, item.target)) {
+            let nextVal = item.target;
+            if (
+              input.addAndSelectVietnamese !== false &&
+              (item.context.includes('[CHỌN NGÔN NGỮ') ||
+                (lower.endsWith('languages.json') && /^english$/i.test(item.source.trim()))) &&
+              /^(english|tiếng anh)$/i.test(nextVal.trim())
+            ) {
+              nextVal = 'Tiếng Việt';
+            }
+            if (setNestedJsonValue(parsed, item.context, nextVal)) {
               updatedAny = true;
+            }
+          }
+          if (
+            updatedAny &&
+            input.addAndSelectVietnamese !== false &&
+            parsed &&
+            typeof parsed === 'object' &&
+            !Array.isArray(parsed) &&
+            Array.isArray((parsed as { languages?: unknown[] }).languages)
+          ) {
+            const db = parsed as {
+              languages: Array<{ code?: string; fallbackDisplayName?: string }>;
+            };
+            const viIdx = db.languages.findIndex(
+              (l) =>
+                l &&
+                (/^(vi|en)(-|$)/i.test(String(l.code ?? '')) ||
+                  /tiếng việt/i.test(String(l.fallbackDisplayName ?? ''))),
+            );
+            if (viIdx > 0) {
+              const [viItem] = db.languages.splice(viIdx, 1);
+              if (viItem) db.languages.unshift(viItem);
             }
           }
           if (updatedAny) {
@@ -1631,62 +1777,70 @@ export async function buildLocalizationPackage(
     }
   }
 
-  if (input.useDirectXOverlay) {
+  let overlayIncluded = false;
+  if (input.useDirectXOverlay !== false) {
     const antiCheat = await scanAntiCheat(input.gamePath);
     if (antiCheat.detected) {
-      throw new Error(
-        `Phát hiện Anti-Cheat (${antiCheat.systems.join(', ')}). HOKAVH đã chặn đóng gói Proxy DLL DirectX để bảo vệ tài khoản của bạn. Hãy tắt tùy chọn Overlay DirectX khi đóng gói.`,
-      );
+      if (input.useDirectXOverlay === true) {
+        throw new Error(
+          `Phát hiện Anti-Cheat (${antiCheat.systems.join(', ')}). HOKAVH đã chặn đóng gói Proxy DLL DirectX để bảo vệ tài khoản của bạn. Hãy tắt tùy chọn Overlay DirectX khi đóng gói.`,
+        );
+      }
+    } else {
+      const dllStatus = getOverlayDllStatus();
+      if (!dllStatus.available || !dllStatus.dllPath) {
+        if (input.useDirectXOverlay === true) {
+          throw new Error(
+            `Chưa tìm thấy tệp hokavh_overlay.dll tại ${dllStatus.expectedPath}. Hãy biên dịch packages/overlay-dll bằng Cargo trước khi đóng gói Overlay DirectX.`,
+          );
+        }
+      } else {
+        const proxyName = input.overlayProxyName === 'dxgi.dll' ? 'dxgi.dll' : 'version.dll';
+        const unrealContentBase =
+          input.engine === 'Unreal Engine'
+            ? await findUnrealContentBaseDir(input.gamePath)
+            : input.gamePath;
+        const unrealWin64Dir = join(unrealContentBase, 'Binaries', 'Win64');
+        const relUnrealWin64 = relative(input.gamePath, unrealWin64Dir).replace(/\\/g, '/');
+        const relPrefix =
+          input.engine === 'Unreal Engine' && existsSync(unrealWin64Dir)
+            ? `${relUnrealWin64}/`
+            : '';
+
+        const dllRel = `${relPrefix}${proxyName}`;
+        const dllDest = join(payloadDir, dllRel);
+        await mkdir(dirname(dllDest), { recursive: true });
+        await copyFile(dllStatus.dllPath, dllDest);
+        manifestFiles.push({
+          packageRelative: dllRel,
+          gameRelative: dllRel,
+          mode: 'add',
+        });
+
+        const configRel = `${relPrefix}hokavh_overlay.json`;
+        const configDest = join(payloadDir, configRel);
+        await writeFile(
+          configDest,
+          JSON.stringify(
+            {
+              creditsText: effectiveCreditText,
+              splashSeconds: input.overlaySplashSeconds ?? 4.5,
+              showCornerWatermark: input.showCreditsBanner !== false,
+              toggleHotkey: 'Shift+V',
+            },
+            null,
+            2,
+          ),
+          'utf8',
+        );
+        manifestFiles.push({
+          packageRelative: configRel,
+          gameRelative: configRel,
+          mode: 'add',
+        });
+        overlayIncluded = true;
+      }
     }
-
-    const dllStatus = getOverlayDllStatus();
-    if (!dllStatus.available || !dllStatus.dllPath) {
-      throw new Error(
-        `Chưa tìm thấy tệp hokavh_overlay.dll tại ${dllStatus.expectedPath}. Hãy biên dịch packages/overlay-dll bằng Cargo trước khi đóng gói Overlay DirectX.`,
-      );
-    }
-
-    const proxyName = input.overlayProxyName === 'dxgi.dll' ? 'dxgi.dll' : 'version.dll';
-    const unrealContentBase =
-      input.engine === 'Unreal Engine' ? await findUnrealContentBaseDir(input.gamePath) : input.gamePath;
-    const unrealWin64Dir = join(unrealContentBase, 'Binaries', 'Win64');
-    const relUnrealWin64 = relative(input.gamePath, unrealWin64Dir).replace(/\\/g, '/');
-    const relPrefix =
-      input.engine === 'Unreal Engine' && existsSync(unrealWin64Dir)
-        ? `${relUnrealWin64}/`
-        : '';
-
-    const dllRel = `${relPrefix}${proxyName}`;
-    const dllDest = join(payloadDir, dllRel);
-    await mkdir(dirname(dllDest), { recursive: true });
-    await copyFile(dllStatus.dllPath, dllDest);
-    manifestFiles.push({
-      packageRelative: dllRel,
-      gameRelative: dllRel,
-      mode: 'add',
-    });
-
-    const configRel = `${relPrefix}hokavh_overlay.json`;
-    const configDest = join(payloadDir, configRel);
-    await writeFile(
-      configDest,
-      JSON.stringify(
-        {
-          creditsText: effectiveCreditText,
-          splashSeconds: input.overlaySplashSeconds ?? 4.5,
-          showCornerWatermark: input.showCreditsBanner !== false,
-          toggleHotkey: 'Shift+V',
-        },
-        null,
-        2,
-      ),
-      'utf8',
-    );
-    manifestFiles.push({
-      packageRelative: configRel,
-      gameRelative: configRel,
-      mode: 'add',
-    });
   }
 
   const builtAt = new Date().toISOString();
@@ -1720,7 +1874,7 @@ export async function buildLocalizationPackage(
     filesWritten: manifestFiles.map((f) => f.gameRelative),
     translatedCount: translatedEntries.length,
     builtAt,
-    containsProxyDll: Boolean(input.useDirectXOverlay),
+    containsProxyDll: overlayIncluded,
   };
 }
 
