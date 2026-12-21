@@ -10,7 +10,7 @@ import {
 } from '../services/app-updater';
 import { createGameBackup, restoreGameBackup } from '../services/game-backup';
 import { detectGame } from '../services/game-detection';
-import { inspectFontFile } from '../services/font-inspector';
+import { auditGameFonts, inspectFontFile } from '../services/font-inspector';
 import { extractGameText } from '../services/game-extraction';
 import type { ExtractParserConfig, ExtractScopeInput } from '../services/game-extraction';
 import {
@@ -228,6 +228,12 @@ export function registerGameHandlers(getMainWindow: () => BrowserWindow | null):
 
   ipcMain.handle('font:inspect-file', async (_event, fontPath: string) =>
     inspectFontFile(fontPath),
+  );
+
+  ipcMain.handle(
+    'font:audit-game',
+    async (_event, params: { gamePath: string; engine: string }) =>
+      auditGameFonts(params.gamePath, params.engine),
   );
 
   ipcMain.handle('package:build', async (_event, input: BuildPackageInput) =>

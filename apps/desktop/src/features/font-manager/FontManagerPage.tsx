@@ -30,6 +30,13 @@ const VIETNAMESE_TEST_CHARS = [
   'Ư', 'Ứ', 'Ừ', 'Ử', 'Ữ', 'Ự',
 ];
 
+const STYLE_HINT_LABEL: Record<'pixel' | 'mono' | 'serif' | 'sans', string> = {
+  pixel: 'Pixel / Retro',
+  mono: 'Monospace',
+  serif: 'Serif / Cổ điển',
+  sans: 'Sans-serif / Hiện đại',
+};
+
 export default function FontManagerPage({
   projects,
   activeProjectId,
@@ -44,6 +51,48 @@ export default function FontManagerPage({
     path: string;
     result: FontInspectionResult;
   } | null>(null);
+  const [gameFontAudit, setGameFontAudit] = useState<{
+    key: string;
+    result: GameFontAuditResult;
+  } | null>(null);
+  const [settledAuditKey, setSettledAuditKey] = useState('');
+
+  const activeAuditKey = activeProject
+    ? `${activeProject.game.path}::${activeProject.game.engine}`
+    : '';
+
+  useEffect(() => {
+    if (!activeProject?.game.path || !window.hokavh?.auditGameFonts) return;
+    let active = true;
+    const key = `${activeProject.game.path}::${activeProject.game.engine}`;
+    window.hokavh
+      .auditGameFonts({
+        gamePath: activeProject.game.path,
+        engine: activeProject.game.engine,
+      })
+      .then((res) => {
+        if (active) setGameFontAudit({ key, result: res });
+      })
+      .catch(() => {
+        // Bỏ qua khi không quét được qua IPC
+      })
+      .finally(() => {
+        if (active) setSettledAuditKey(key);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeProject]);
+
+  const liveGameAudit =
+    activeAuditKey && gameFontAudit?.key === activeAuditKey ? gameFontAudit.result : null;
+  const isAuditingGame = Boolean(
+    activeAuditKey &&
+      typeof window !== 'undefined' &&
+      window.hokavh &&
+      !liveGameAudit &&
+      settledAuditKey !== activeAuditKey,
+  );
 
   useEffect(() => {
     const filePath = fontConfig.fontFilePath;
@@ -64,6 +113,24 @@ export default function FontManagerPage({
 
   const fontInspection =
     fontConfig.fontFilePath && fontScan?.path === fontConfig.fontFilePath ? fontScan.result : null;
+
+  const handleApplyRecommendedFont = () => {
+    if (!liveGameAudit?.recommendedFontPath) return;
+    const fileName =
+      liveGameAudit.recommendedFontPath.split(/[\\/]/).pop() ||
+      `${liveGameAudit.recommendedFontName}.ttf`;
+    const matchedBuiltin = BUILTIN_FONTS.find(
+      (b) => b.name.toLowerCase() === liveGameAudit.recommendedFontName.toLowerCase(),
+    );
+    onChangeFontConfig({
+      ...fontConfig,
+      fontName: matchedBuiltin ? matchedBuiltin.name : fontConfig.fontName,
+      fontFileName: fileName,
+      fontFilePath: liveGameAudit.recommendedFontPath,
+      includeFullVietnamese: true,
+    });
+    setSavedToast(false);
+  };
 
   const handleFontFilePick = async () => {
     const picked = await window.hokavh?.selectFontFile();
@@ -129,6 +196,107 @@ export default function FontManagerPage({
           Đã lưu cấu hình phông chữ. Khi chạy Đóng gói & Kiểm tra, tệp phông chữ sẽ được đóng gói
           kèm bản Việt hóa.
         </div>
+      )}
+
+      {activeProject && (
+        <Card>
+          <div className="workspace-section-head">
+            <div>
+              <h3>Phân tích & Tự chọn phông chữ cho {activeProject.game.name}</h3>
+              <p>
+                HOKAVH tự kiểm tra các font gốc trong thư mục/gói game (bao gồm Construct SpriteFont) và
+                tự động vá hoặc vẽ bổ sung dấu tiếng Việt khi đóng gói.
+              </p>
+            </div>
+            <div className="workspace-actions-row">
+              {liveGameAudit && (
+                <Badge variant={liveGameAudit.needsFontPatch ? 'warning' : 'success'}>
+                  {STYLE_HINT_LABEL[liveGameAudit.styleHint]}
+                </Badge>
+              )}
+              {liveGameAudit?.recommendedFontPath && (
+                <Button type="button" variant="secondary" size="sm" onClick={handleApplyRecommendedFont}>
+                  Dùng font đề xuất ({liveGameAudit.recommendedFontName})
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {isAuditingGame && !liveGameAudit ? (
+            <div className="workspace-notice">Đang quét font gốc và SpriteFont trong thư mục game...</div>
+          ) : liveGameAudit ? (
+            <>
+              <div
+                className={`workspace-notice ${
+                  liveGameAudit.needsFontPatch ? 'warning' : 'success'
+                }`}
+              >
+                <div>{liveGameAudit.summary}</div>
+                {liveGameAudit.recommendedFontPath && (
+                  <div style={{ marginTop: 4, fontSize: 12 }}>
+                    Font dự phòng tự động:{' '}
+                    <strong>{liveGameAudit.recommendedFontName}</strong> ({liveGameAudit.recommendedCoverage}%
+                    ký tự tiếng Việt) —{' '}
+                    <span className="workspace-code">{liveGameAudit.recommendedFontPath}</span>
+                  </div>
+                )}
+              </div>
+
+              {liveGameAudit.discoveredFonts.length > 0 && (
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))',
+                    gap: 8,
+                    marginTop: 10,
+                  }}
+                >
+                  {liveGameAudit.discoveredFonts.slice(0, 8).map((fontItem) => (
+                    <div
+                      key={`${fontItem.location}::${fontItem.name}`}
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: 10,
+                        border: '1px solid var(--border-subtle)',
+                        background: 'rgba(255,255,255,0.02)',
+                        fontSize: 12,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: 8,
+                        }}
+                      >
+                        <strong style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {fontItem.name}
+                        </strong>
+                        <Badge
+                          variant={
+                            fontItem.coveragePercent === 100
+                              ? 'success'
+                              : fontItem.coveragePercent === null
+                                ? 'default'
+                                : 'warning'
+                          }
+                        >
+                          {fontItem.coveragePercent === null
+                            ? fontItem.kind.toUpperCase()
+                            : `${fontItem.coveragePercent}%`}
+                        </Badge>
+                      </div>
+                      <div style={{ color: 'var(--text-muted)', marginTop: 4, fontSize: 11 }}>
+                        {fontItem.note}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          ) : null}
+        </Card>
       )}
 
       <div className="workspace-grid-2">

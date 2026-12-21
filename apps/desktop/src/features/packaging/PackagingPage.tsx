@@ -70,13 +70,21 @@ export default function PackagingPage({
     path: string;
     result: FontInspectionResult;
   } | null>(null);
+  const [gameFontAudit, setGameFontAudit] = useState<{
+    key: string;
+    result: GameFontAuditResult;
+  } | null>(null);
 
   const activeGamePath = activeProject?.game.path ?? '';
+  const activeGameEngine = activeProject?.game.engine ?? '';
+  const activeFontAuditKey = activeGamePath ? `${activeGamePath}::${activeGameEngine}` : '';
   const liveAntiCheat =
     antiCheatScan?.path === activeGamePath ? antiCheatScan.result : activeProject?.game.antiCheat;
   const antiCheatBlocked = Boolean(liveAntiCheat?.detected);
   const fontInspection =
     fontConfig.fontFilePath && fontScan?.path === fontConfig.fontFilePath ? fontScan.result : null;
+  const liveFontAudit =
+    activeFontAuditKey && gameFontAudit?.key === activeFontAuditKey ? gameFontAudit.result : null;
 
   useEffect(() => {
     const filePath = fontConfig.fontFilePath;
@@ -129,6 +137,23 @@ export default function PackagingPage({
       active = false;
     };
   }, [activeGamePath]);
+
+  useEffect(() => {
+    if (!activeGamePath || !window.hokavh?.auditGameFonts) return;
+    let active = true;
+    const key = `${activeGamePath}::${activeGameEngine}`;
+    window.hokavh
+      .auditGameFonts({ gamePath: activeGamePath, engine: activeGameEngine })
+      .then((res) => {
+        if (active) setGameFontAudit({ key, result: res });
+      })
+      .catch(() => {
+        // Bỏ qua khi không có IPC
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeGamePath, activeGameEngine]);
 
   const projectEntries = useMemo(
     () => (activeProject ? entries.filter((item) => item.projectId === activeProject.id) : []),
@@ -205,23 +230,31 @@ export default function PackagingPage({
           : 'warning',
     },
     {
-      title: 'Kiểm tra phông chữ tiếng Việt (.ttf / .otf)',
+      title: 'Kiểm tra & tự cân chỉnh phông chữ tiếng Việt',
       detail: fontInspection
         ? fontInspection.valid
           ? `Font "${fontConfig.fontFileName}" (${fontInspection.format.toUpperCase()}) hỗ trợ ${fontInspection.vietnameseSupported}/${fontInspection.vietnameseTotal} ký tự tiếng Việt (${fontInspection.coveragePercent}%).`
           : `Font "${fontConfig.fontFileName}" không hợp lệ: ${fontInspection.error ?? 'lỗi đọc bảng cmap'}.`
-        : fontConfig.fontFilePath
-          ? `Sẽ đóng gói kèm tệp font "${fontConfig.fontFileName}".`
-          : fontConfig.includeFullVietnamese
-            ? `Đang bật đủ bộ ký tự tiếng Việt (chưa gắn tệp .ttf/.otf riêng).`
-            : 'Chưa bật nạp đủ 134 ký tự tiếng Việt trong Quản lý phông chữ.',
+        : liveFontAudit
+          ? `${liveFontAudit.summary}${
+              liveFontAudit.recommendedFontPath
+                ? ` Sẽ tự áp dụng "${liveFontAudit.recommendedFontName}" (${liveFontAudit.recommendedCoverage}%) khi đóng gói.`
+                : ''
+            }`
+          : fontConfig.fontFilePath
+            ? `Sẽ đóng gói kèm tệp font "${fontConfig.fontFileName}".`
+            : fontConfig.includeFullVietnamese
+              ? `Đang bật tự động chọn font tiếng Việt 100% & mở rộng SpriteFont khi đóng gói.`
+              : 'Chưa bật nạp đủ 134 ký tự tiếng Việt trong Quản lý phông chữ.',
       status: !hasChecked
         ? 'pending'
         : fontInspection
           ? fontInspection.valid && fontInspection.missingChars.length === 0
             ? 'passed'
             : 'warning'
-          : fontConfig.fontFilePath || fontConfig.includeFullVietnamese
+          : liveFontAudit?.recommendedCoverage === 100 ||
+              fontConfig.fontFilePath ||
+              fontConfig.includeFullVietnamese
             ? 'passed'
             : 'warning',
     },
@@ -252,6 +285,17 @@ export default function PackagingPage({
           if (res.detected) {
             setUseDirectXOverlay(false);
           }
+        })
+        .catch(() => {
+          // Bỏ qua khi không có IPC
+        });
+    }
+    if (activeGamePath && window.hokavh?.auditGameFonts) {
+      const key = `${activeGamePath}::${activeGameEngine}`;
+      void window.hokavh
+        .auditGameFonts({ gamePath: activeGamePath, engine: activeGameEngine })
+        .then((res) => {
+          setGameFontAudit({ key, result: res });
         })
         .catch(() => {
           // Bỏ qua khi không có IPC

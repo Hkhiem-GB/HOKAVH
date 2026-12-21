@@ -1,4 +1,8 @@
-import { readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { readdir, readFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
+import { collectUnrealPakFiles, readUnrealPakIndex } from './unreal-assets';
+import { listZipEntryNames, readZipMatchedEntries } from './zip-archive';
 
 export const VIETNAMESE_REQUIRED_CHARS = Array.from(
   new Set(
@@ -186,4 +190,341 @@ export async function inspectFontFile(fontPath: string): Promise<FontInspectionR
       error: err instanceof Error ? err.message : 'Không đọc được tệp font.',
     };
   }
+}
+
+export type FontStyleHint = 'pixel' | 'mono' | 'serif' | 'sans';
+
+export type ResolvedVietnameseFont = {
+  filePath: string;
+  fileName: string;
+  displayName: string;
+  source: 'user' | 'auto-system';
+  inspection: FontInspectionResult;
+};
+
+type WindowsFontCatalogItem = {
+  fileName: string;
+  displayName: string;
+  styles: FontStyleHint[];
+};
+
+const WINDOWS_FONT_CATALOG: WindowsFontCatalogItem[] = [
+  { fileName: 'tahoma.ttf', displayName: 'Tahoma', styles: ['pixel', 'sans'] },
+  { fileName: 'segoeui.ttf', displayName: 'Segoe UI', styles: ['sans'] },
+  { fileName: 'arial.ttf', displayName: 'Arial', styles: ['sans'] },
+  { fileName: 'consola.ttf', displayName: 'Consolas', styles: ['mono', 'pixel'] },
+  { fileName: 'lucon.ttf', displayName: 'Lucida Console', styles: ['mono'] },
+  { fileName: 'georgia.ttf', displayName: 'Georgia', styles: ['serif'] },
+  { fileName: 'times.ttf', displayName: 'Times New Roman', styles: ['serif'] },
+  { fileName: 'verdana.ttf', displayName: 'Verdana', styles: ['sans'] },
+  { fileName: 'calibri.ttf', displayName: 'Calibri', styles: ['sans'] },
+];
+
+export function inferFontStyleHint(fontNames: string[]): FontStyleHint {
+  const joined = fontNames.join(' ').toLowerCase();
+  if (/(04b|pixel|8bit|bitmap|retro|arcade|vcr|minecraft|press.?start)/i.test(joined)) {
+    return 'pixel';
+  }
+  if (/(mono|consol|courier|code|fixed|terminal|mplus-1m)/i.test(joined)) {
+    return 'mono';
+  }
+  if (/(serif|georgia|times|garamond|cambria|palatino|mincho|song|baskerville)/i.test(joined)) {
+    return 'serif';
+  }
+  return 'sans';
+}
+
+export async function resolveBestVietnameseFontFile(options?: {
+  preferredPath?: string;
+  preferredName?: string;
+  styleHint?: FontStyleHint;
+  fontsDirs?: string[];
+}): Promise<ResolvedVietnameseFont | null> {
+  const userPath = options?.preferredPath?.trim();
+  if (userPath && existsSync(userPath) && /\.(ttf|otf)$/i.test(userPath)) {
+    const inspection = await inspectFontFile(userPath);
+    if (inspection.valid && inspection.coveragePercent === 100) {
+      return {
+        filePath: userPath,
+        fileName: basename(userPath),
+        displayName: options?.preferredName?.trim() || basename(userPath),
+        source: 'user',
+        inspection,
+      };
+    }
+  }
+
+  const dirs = options?.fontsDirs?.length
+    ? options.fontsDirs
+    : ['C:\\Windows\\Fonts'];
+  const hint = options?.styleHint ?? 'sans';
+  const prefNameLower = (options?.preferredName ?? '').trim().toLowerCase();
+
+  // Sắp xếp ưu tiên: đúng tên người dùng muốn -> đúng style game gốc -> Tahoma/Segoe UI mặc định
+  const ordered = [...WINDOWS_FONT_CATALOG].sort((a, b) => {
+    const aExact = prefNameLower && a.displayName.toLowerCase() === prefNameLower ? 2 : 0;
+    const bExact = prefNameLower && b.displayName.toLowerCase() === prefNameLower ? 2 : 0;
+    if (aExact !== bExact) return bExact - aExact;
+    const aStyle = a.styles[0] === hint ? 2 : a.styles.includes(hint) ? 1 : 0;
+    const bStyle = b.styles[0] === hint ? 2 : b.styles.includes(hint) ? 1 : 0;
+    return bStyle - aStyle;
+  });
+
+  let bestPartial: ResolvedVietnameseFont | null = null;
+  for (const dir of dirs) {
+    if (!existsSync(dir)) continue;
+    for (const item of ordered) {
+      const candidatePath = join(dir, item.fileName);
+      if (!existsSync(candidatePath)) continue;
+      const inspection = await inspectFontFile(candidatePath);
+      if (!inspection.valid) continue;
+      const entry: ResolvedVietnameseFont = {
+        filePath: candidatePath,
+        fileName: item.fileName,
+        displayName: item.displayName,
+        source: 'auto-system',
+        inspection,
+      };
+      if (inspection.coveragePercent === 100) {
+        return entry;
+      }
+      if (!bestPartial || inspection.coveragePercent > bestPartial.inspection.coveragePercent) {
+        bestPartial = entry;
+      }
+    }
+  }
+
+  return bestPartial;
+}
+
+export type GameDiscoveredFont = {
+  name: string;
+  location: string;
+  kind: 'ttf' | 'otf' | 'woff' | 'spritefont' | 'unreal-font';
+  coveragePercent: number | null;
+  vietnameseSupported?: number;
+  vietnameseTotal: number;
+  note: string;
+};
+
+export type GameFontAuditResult = {
+  engine: string;
+  styleHint: FontStyleHint;
+  discoveredFonts: GameDiscoveredFont[];
+  needsFontPatch: boolean;
+  hasSpriteFonts: boolean;
+  recommendedFontName: string;
+  recommendedFontPath: string | null;
+  recommendedCoverage: number;
+  summary: string;
+};
+
+function computeCharsetCoverage(charSet: string): {
+  supported: number;
+  total: number;
+  percent: number;
+} {
+  const set = new Set(Array.from(charSet));
+  let supported = 0;
+  for (const ch of VIETNAMESE_REQUIRED_CHARS) {
+    if (set.has(ch)) supported += 1;
+  }
+  const total = VIETNAMESE_REQUIRED_CHARS.length;
+  return {
+    supported,
+    total,
+    percent: Math.round((supported / total) * 100),
+  };
+}
+
+export async function auditGameFonts(
+  gamePath: string,
+  engine: string,
+): Promise<GameFontAuditResult> {
+  const total = VIETNAMESE_REQUIRED_CHARS.length;
+  const discoveredFonts: GameDiscoveredFont[] = [];
+  let hasSpriteFonts = false;
+
+  if (existsSync(gamePath)) {
+    const looseWalk = async (dir: string, depth: number) => {
+      if (depth > 4 || discoveredFonts.length >= 30) return;
+      try {
+        const items = await readdir(dir, { withFileTypes: true });
+        for (const item of items) {
+          const full = join(dir, item.name);
+          if (item.isDirectory()) {
+            if (/^(node_modules|\.git|locales|swiftshader|backups)$/i.test(item.name)) continue;
+            await looseWalk(full, depth + 1);
+            continue;
+          }
+          const lower = item.name.toLowerCase();
+          if (lower.endsWith('.ttf') || lower.endsWith('.otf')) {
+            const insp = await inspectFontFile(full);
+            discoveredFonts.push({
+              name: item.name,
+              location: full.slice(gamePath.length + 1),
+              kind: lower.endsWith('.otf') ? 'otf' : 'ttf',
+              coveragePercent: insp.valid ? insp.coveragePercent : null,
+              vietnameseSupported: insp.valid ? insp.vietnameseSupported : undefined,
+              vietnameseTotal: total,
+              note: insp.valid
+                ? `${insp.vietnameseSupported}/${total} ký tự tiếng Việt (${insp.coveragePercent}%)`
+                : insp.error || 'Không đọc được cmap font',
+            });
+          } else if (lower.endsWith('.woff') || lower.endsWith('.woff2')) {
+            discoveredFonts.push({
+              name: item.name,
+              location: full.slice(gamePath.length + 1),
+              kind: 'woff',
+              coveragePercent: null,
+              vietnameseTotal: total,
+              note: 'WebFont (.woff/.woff2) cần theo dõi hoặc vá fallback CSS nếu thiếu dấu.',
+            });
+          } else if (lower === 'package.nw' || lower.endsWith('.nw')) {
+            const zipList = await listZipEntryNames(full);
+            const zipFontPaths = zipList
+              .filter((e) => /\.(ttf|otf|woff2?)$/i.test(e.fileName))
+              .map((e) => e.fileName);
+            const hasDataJson = zipList.some((e) => e.fileName.toLowerCase() === 'data.json');
+            const matched = await readZipMatchedEntries(
+              full,
+              (name) =>
+                zipFontPaths.includes(name) || name.toLowerCase() === 'data.json',
+              64 * 1024 * 1024,
+            );
+
+            for (const fPath of zipFontPaths) {
+              const buf = matched.get(fPath);
+              const lowerF = fPath.toLowerCase();
+              if (buf && (lowerF.endsWith('.ttf') || lowerF.endsWith('.otf'))) {
+                const insp = inspectFontBuffer(buf);
+                discoveredFonts.push({
+                  name: basename(fPath),
+                  location: `${item.name}::${fPath}`,
+                  kind: lowerF.endsWith('.otf') ? 'otf' : 'ttf',
+                  coveragePercent: insp.valid ? insp.coveragePercent : null,
+                  vietnameseSupported: insp.valid ? insp.vietnameseSupported : undefined,
+                  vietnameseTotal: total,
+                  note: insp.valid
+                    ? `${insp.vietnameseSupported}/${total} ký tự tiếng Việt (${insp.coveragePercent}%)`
+                    : 'Không đọc được cmap',
+                });
+              } else {
+                discoveredFonts.push({
+                  name: basename(fPath),
+                  location: `${item.name}::${fPath}`,
+                  kind: 'woff',
+                  coveragePercent: null,
+                  vietnameseTotal: total,
+                  note: 'WebFont đóng gói trong package.nw',
+                });
+              }
+            }
+
+            if (hasDataJson) {
+              const dataBuf = matched.get('data.json') ?? matched.get('Data.json');
+              if (dataBuf) {
+                try {
+                  const dataObj = JSON.parse(dataBuf.toString('utf8')) as { project?: unknown[] };
+                  const objs = Array.isArray(dataObj.project?.[3]) ? dataObj.project![3]! : [];
+                  const sfSet = new Set<number>();
+                  const sfNames = new Map<number, string>();
+                  objs.forEach((o, i) => {
+                    if (Array.isArray(o) && o[1] === 31 && typeof o[0] === 'string') {
+                      sfSet.add(i);
+                      sfNames.set(i, o[0]);
+                    }
+                  });
+                  const seenSf = new Set<number>();
+                  const walkSf = (node: unknown) => {
+                    if (!Array.isArray(node)) return;
+                    if (
+                      node.length >= 6 &&
+                      typeof node[1] === 'number' &&
+                      sfSet.has(node[1]) &&
+                      !seenSf.has(node[1]) &&
+                      Array.isArray(node[5]) &&
+                      typeof node[5][4] === 'string'
+                    ) {
+                      seenSf.add(node[1]);
+                      hasSpriteFonts = true;
+                      const cov = computeCharsetCoverage(node[5][4]);
+                      discoveredFonts.push({
+                        name: sfNames.get(node[1]) ?? `SpriteFont #${node[1]}`,
+                        location: `${item.name}::data.json`,
+                        kind: 'spritefont',
+                        coveragePercent: cov.percent,
+                        vietnameseSupported: cov.supported,
+                        vietnameseTotal: total,
+                        note: `SpriteFont PNG (${cov.supported}/${total} dấu tiếng Việt · ${cov.percent}%)`,
+                      });
+                      return;
+                    }
+                    for (const child of node) walkSf(child);
+                  };
+                  if (sfSet.size > 0) walkSf(dataObj.project);
+                } catch {
+                  // Bỏ qua nếu data.json không hợp lệ
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // Bỏ qua lỗi duyệt thư mục
+      }
+    };
+
+    await looseWalk(gamePath, 0);
+
+    if (engine === 'Unreal Engine' && discoveredFonts.length === 0) {
+      const { pakFiles } = await collectUnrealPakFiles(gamePath);
+      for (const pakPath of pakFiles.slice(0, 3)) {
+        const scan = await readUnrealPakIndex(pakPath);
+        if (scan.error) continue;
+        const ueFonts = scan.entries
+          .filter((e) => /\.(ttf|otf|ufont)$/i.test(e.path) && !/^engine\//i.test(e.path))
+          .slice(0, 12);
+        for (const f of ueFonts) {
+          discoveredFonts.push({
+            name: basename(f.path),
+            location: `${basename(pakPath)}::${f.path}`,
+            kind: 'unreal-font',
+            coveragePercent: null,
+            vietnameseTotal: total,
+            note: 'Phông chữ nội bộ Unreal Engine',
+          });
+        }
+      }
+    }
+  }
+
+  const styleHint = inferFontStyleHint(discoveredFonts.map((f) => f.name));
+  const bestFont = await resolveBestVietnameseFontFile({ styleHint });
+  const incompleteFonts = discoveredFonts.filter(
+    (f) => f.coveragePercent !== null && f.coveragePercent < 100,
+  );
+  const needsFontPatch =
+    incompleteFonts.length > 0 || hasSpriteFonts || engine === 'Ren’Py' || engine === 'RPG Maker';
+
+  let summary = 'Phông chữ gốc đủ hoặc dùng fallback Unicode hệ thống.';
+  if (hasSpriteFonts && incompleteFonts.length > 0) {
+    summary = `Phát hiện ${discoveredFonts.filter((f) => f.kind === 'spritefont').length} SpriteFont ảnh thiếu dấu tiếng Việt. HOKAVH sẽ tự động vẽ bổ sung đầy đủ glyph tiếng Việt bằng ${bestFont?.displayName ?? 'Tahoma'} và vá cả tệp font trong gói.`;
+  } else if (incompleteFonts.length > 0) {
+    summary = `Có ${incompleteFonts.length} phông trong game thiếu dấu tiếng Việt (thấp nhất ${Math.min(...incompleteFonts.map((f) => f.coveragePercent ?? 0))}%). Hệ thống khuyến nghị dùng ${bestFont?.displayName ?? 'Segoe UI / Tahoma'} (100%).`;
+  } else if (bestFont && (engine === 'Ren’Py' || engine === 'RPG Maker')) {
+    summary = `Tự động đính kèm phông ${bestFont.displayName} (${bestFont.inspection.coveragePercent}% dấu tiếng Việt) khi đóng gói cho ${engine}.`;
+  }
+
+  return {
+    engine,
+    styleHint,
+    discoveredFonts,
+    needsFontPatch,
+    hasSpriteFonts,
+    recommendedFontName: bestFont?.displayName ?? 'Tahoma',
+    recommendedFontPath: bestFont?.filePath ?? null,
+    recommendedCoverage: bestFont?.inspection.coveragePercent ?? 100,
+    summary,
+  };
 }

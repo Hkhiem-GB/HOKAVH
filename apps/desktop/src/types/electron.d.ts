@@ -106,6 +106,30 @@ declare global {
     error?: string;
   };
 
+  type FontStyleHint = 'pixel' | 'mono' | 'serif' | 'sans';
+
+  type GameDiscoveredFont = {
+    name: string;
+    location: string;
+    kind: 'ttf' | 'otf' | 'woff' | 'spritefont' | 'unreal-font';
+    coveragePercent: number | null;
+    vietnameseSupported?: number;
+    vietnameseTotal: number;
+    note: string;
+  };
+
+  type GameFontAuditResult = {
+    engine: string;
+    styleHint: FontStyleHint;
+    discoveredFonts: GameDiscoveredFont[];
+    needsFontPatch: boolean;
+    hasSpriteFonts: boolean;
+    recommendedFontName: string;
+    recommendedFontPath: string | null;
+    recommendedCoverage: number;
+    summary: string;
+  };
+
   type ExtractGameTextResponse = {
     entries: Array<{
       id: string;
@@ -325,6 +349,7 @@ declare global {
       }) => Promise<ExtractGameTextResponse>;
       cancelGameExtraction: (requestId?: string) => Promise<{ cancelled: boolean }>;
       inspectFontFile: (fontPath: string) => Promise<FontInspectionResult>;
+      auditGameFonts: (params: { gamePath: string; engine: string }) => Promise<GameFontAuditResult>;
       createGameBackup: (params: {
         gameName: string;
         gamePath: string;

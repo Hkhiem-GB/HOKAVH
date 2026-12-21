@@ -6,7 +6,13 @@ import { scanAntiCheat } from './anti-cheat';
 import { patchGodotSceneStrings, patchSubtitleContent } from './archive-parsers';
 import { backupExactFiles, createGameBackup } from './game-backup';
 import { parseCsvRows, parseDelimitedRows } from './game-extraction';
+import {
+  inferFontStyleHint,
+  inspectFontBuffer,
+  resolveBestVietnameseFontFile,
+} from './font-inspector';
 import { renderTranslatedTextOnImage } from './image-ocr';
+import { extendConstruct3SpriteFonts } from './spritefont-patcher';
 import { parseUnityAssetsFile, patchUnityAssetsBuffer } from './unity-assets';
 import type { MonoFieldEdit } from './unity-assets';
 import {
@@ -309,7 +315,27 @@ function fitTextToSpriteCharset(text: string, charset: string): string {
     .replace(/[\u0300-\u036f]/g, '');
 }
 
-async function resolveVietnameseTtfBuffer(preferredFontPath?: string): Promise<Buffer | null> {
+async function resolveVietnameseTtfBuffer(
+  preferredFontPath?: string,
+  preferredFontName?: string,
+  styleHint?: 'pixel' | 'mono' | 'serif' | 'sans',
+): Promise<{ path: string; buffer: Buffer } | null> {
+  const resolved = await resolveBestVietnameseFontFile({
+    preferredPath: preferredFontPath,
+    preferredName: preferredFontName,
+    styleHint,
+  });
+  if (resolved) {
+    try {
+      const buf = await readFile(resolved.filePath);
+      if (buf.length > 0 && buf.length <= 16 * 1024 * 1024) {
+        return { path: resolved.filePath, buffer: buf };
+      }
+    } catch {
+      // Thử danh sách dự phòng bên dưới
+    }
+  }
+
   const candidates = [
     preferredFontPath?.trim() ?? '',
     'C:\\Windows\\Fonts\\tahoma.ttf',
@@ -325,7 +351,7 @@ async function resolveVietnameseTtfBuffer(preferredFontPath?: string): Promise<B
       if (!fontPath.toLowerCase().endsWith('.ttf') && !fontPath.toLowerCase().endsWith('.otf')) {
         continue;
       }
-      return await readFile(fontPath);
+      return { path: fontPath, buffer: await readFile(fontPath) };
     } catch {
       continue;
     }
@@ -513,12 +539,23 @@ export async function buildLocalizationPackage(
 
   const manifestFiles: PackageManifest['files'] = [];
   let copiedFontName: string | null = null;
+  let effectiveFontPath: string | undefined;
   let unrealPostInstall: PackageManifest['unrealPostInstall'] | undefined;
 
   if (input.fontFilePath && existsSync(input.fontFilePath)) {
     const fStat = await stat(input.fontFilePath);
     if (fStat.isFile()) {
+      effectiveFontPath = input.fontFilePath;
       copiedFontName = basename(input.fontFilePath);
+    }
+  } else {
+    const autoResolved = await resolveBestVietnameseFontFile({
+      preferredName: input.fontName,
+      styleHint: inferFontStyleHint([input.fontName]),
+    });
+    if (autoResolved && existsSync(autoResolved.filePath)) {
+      effectiveFontPath = autoResolved.filePath;
+      copiedFontName = autoResolved.fileName;
     }
   }
 
@@ -576,17 +613,21 @@ export async function buildLocalizationPackage(
             '    config.language = "vietnamese"',
           ];
 
-    if (copiedFontName) {
+    if (copiedFontName && effectiveFontPath) {
       const fontRel = `game/tl/vietnamese/fonts/${copiedFontName}`;
       const fontDest = join(payloadDir, fontRel);
       await mkdir(dirname(fontDest), { recursive: true });
-      await copyFile(input.fontFilePath!, fontDest);
+      await copyFile(effectiveFontPath, fontDest);
       manifestFiles.push({
         packageRelative: fontRel,
         gameRelative: fontRel,
         mode: 'add',
       });
       initLines.push(`    style.default.font = "tl/vietnamese/fonts/${copiedFontName}"`);
+      initLines.push(`    gui.text_font = "tl/vietnamese/fonts/${copiedFontName}"`);
+      initLines.push(`    gui.name_text_font = "tl/vietnamese/fonts/${copiedFontName}"`);
+      initLines.push(`    gui.interface_text_font = "tl/vietnamese/fonts/${copiedFontName}"`);
+      initLines.push(`    gui.button_text_font = "tl/vietnamese/fonts/${copiedFontName}"`);
     }
 
     const creditText = escapeRenPyString(
@@ -864,18 +905,42 @@ export async function buildLocalizationPackage(
       });
     }
 
-    if (copiedFontName) {
-      const fontRel = existsSync(join(input.gamePath, 'www'))
-        ? `www/fonts/${copiedFontName}`
-        : `fonts/${copiedFontName}`;
+    if (copiedFontName && effectiveFontPath) {
+      const isMv = existsSync(join(input.gamePath, 'www'));
+      const fontsFolderRel = isMv ? 'www/fonts' : 'fonts';
+      const fontRel = `${fontsFolderRel}/${copiedFontName}`;
       const fontDest = join(payloadDir, fontRel);
       await mkdir(dirname(fontDest), { recursive: true });
-      await copyFile(input.fontFilePath!, fontDest);
+      await copyFile(effectiveFontPath, fontDest);
       manifestFiles.push({
         packageRelative: fontRel,
         gameRelative: fontRel,
         mode: 'add',
       });
+
+      const gameFontCssRel = `${fontsFolderRel}/gamefont.css`;
+      const gameFontCssSrc = join(input.gamePath, gameFontCssRel);
+      if (existsSync(gameFontCssSrc)) {
+        try {
+          const cssRaw = await readFile(gameFontCssSrc, 'utf8');
+          const patchedCss = cssRaw.replace(
+            /url\(["']?[^)"']+\.(?:ttf|otf|woff2?)["']?\)/gi,
+            `url("${copiedFontName}")`,
+          );
+          if (patchedCss !== cssRaw) {
+            const cssDest = join(payloadDir, gameFontCssRel);
+            await mkdir(dirname(cssDest), { recursive: true });
+            await writeFile(cssDest, patchedCss, 'utf8');
+            manifestFiles.push({
+              packageRelative: gameFontCssRel,
+              gameRelative: gameFontCssRel,
+              mode: 'replace',
+            });
+          }
+        } catch {
+          // Bỏ qua nếu không đọc được gamefont.css
+        }
+      }
     }
 
     if (input.showCreditsBanner !== false) {
@@ -1604,6 +1669,8 @@ export async function buildLocalizationPackage(
       try {
         const srcArchive = join(input.gamePath, archiveRel);
         const zipFontPaths: string[] = [];
+        const zipCssPaths: string[] = [];
+        const zipWoffPaths: string[] = [];
         const origEntries = await readZipMatchedEntries(
           srcArchive,
           (name) => {
@@ -1612,34 +1679,126 @@ export async function buildLocalizationPackage(
               zipFontPaths.push(name);
               return true;
             }
+            if (lower.endsWith('.woff') || lower.endsWith('.woff2')) {
+              zipWoffPaths.push(name);
+              return false;
+            }
+            if (lower === 'style.css' || lower.endsWith('/style.css')) {
+              zipCssPaths.push(name);
+              return true;
+            }
             return innerMap.has(name) || lower === 'data.json';
           },
-          16 * 1024 * 1024,
+          64 * 1024 * 1024,
         );
         const replacements = new Map<string, Buffer>();
 
-        // Phát hiện SpriteFont giới hạn dấu (ví dụ font_languages của Construct 3)
+        const styleHint = inferFontStyleHint([
+          ...zipFontPaths,
+          ...zipWoffPaths,
+          input.fontName || '',
+        ]);
+        const resolvedTtf = await resolveVietnameseTtfBuffer(
+          input.fontFilePath,
+          input.fontName,
+          styleHint,
+        );
+
+        // Phát hiện & tự động mở rộng bảng SpriteFont của Construct 3 để hỗ trợ đủ 134 ký tự tiếng Việt
         let spriteFontCharset = '';
         const dataJsonBuf = origEntries.get('data.json');
         if (dataJsonBuf) {
           const dataJsonText = dataJsonBuf.toString('utf8');
-          const fontIdx = dataJsonText.indexOf('"font_languages"');
-          const searchSlice =
-            fontIdx >= 0 ? dataJsonText.slice(fontIdx, fontIdx + 16000) : dataJsonText.slice(0, 64000);
-          const fontLangMatch = searchSlice.match(
-            /,\s*(?:true|false),\s*\d+,\s*\d+,\s*"([A-Za-z][^"]{15,400})"/,
-          );
-          if (fontLangMatch?.[1]) {
-            spriteFontCharset = fontLangMatch[1];
+          const referencedPngUrls = new Set<string>();
+          try {
+            const parsedData = JSON.parse(dataJsonText) as { project?: unknown[] };
+            const objTypes = Array.isArray(parsedData.project?.[3])
+              ? (parsedData.project![3] as unknown[])
+              : [];
+            for (const rawDef of objTypes) {
+              if (!Array.isArray(rawDef) || rawDef[1] !== 31) continue;
+              const tex = rawDef[6];
+              if (Array.isArray(tex) && typeof tex[0] === 'string' && tex[6] !== true) {
+                referencedPngUrls.add(tex[0]);
+              }
+            }
+          } catch {
+            // Bỏ qua nếu data.json không parse được
+          }
+
+          if (referencedPngUrls.size > 0) {
+            const pngEntries = await readZipMatchedEntries(
+              srcArchive,
+              (name) => referencedPngUrls.has(name),
+              32 * 1024 * 1024,
+            );
+            const neededTexts: string[] = [];
+            for (const fileEntries of innerMap.values()) {
+              for (const item of fileEntries) {
+                if (item.target) neededTexts.push(item.target);
+              }
+            }
+
+            const sfExtended = await extendConstruct3SpriteFonts({
+              dataJsonText,
+              readImageEntry: (url) => pngEntries.get(url),
+              ttfFontPath: resolvedTtf?.path ?? null,
+              neededTexts,
+            });
+
+            if (sfExtended.patchedDataJsonText) {
+              replacements.set('data.json', Buffer.from(sfExtended.patchedDataJsonText, 'utf8'));
+              for (const [imgPath, imgBuf] of sfExtended.imageReplacements.entries()) {
+                replacements.set(imgPath, imgBuf);
+              }
+            }
+            if (
+              sfExtended.extendedSheetCount === 0 &&
+              sfExtended.remainingLimitedCharsets.length > 0
+            ) {
+              spriteFontCharset = sfExtended.remainingLimitedCharsets[0] || '';
+            }
+          } else {
+            const fontIdx = dataJsonText.indexOf('"font_languages"');
+            const searchSlice =
+              fontIdx >= 0
+                ? dataJsonText.slice(fontIdx, fontIdx + 16000)
+                : dataJsonText.slice(0, 64000);
+            const fontLangMatch = searchSlice.match(
+              /,\s*(?:true|false),\s*\d+,\s*\d+,\s*"([A-Za-z][^"]{15,400})"/,
+            );
+            if (fontLangMatch?.[1]) {
+              spriteFontCharset = fontLangMatch[1];
+            }
           }
         }
 
-        // Vá các font TTF/OTF bên trong gói để hiển thị đủ dấu tiếng Việt
-        if (zipFontPaths.length > 0) {
-          const ttfBuf = await resolveVietnameseTtfBuffer(input.fontFilePath);
-          if (ttfBuf) {
-            for (const fontInnerPath of zipFontPaths) {
-              replacements.set(fontInnerPath, ttfBuf);
+        // Vá các font TTF/OTF thiếu dấu tiếng Việt (hoặc theo lựa chọn thủ công của người dùng)
+        const manualUserFont = Boolean(input.fontFilePath?.trim());
+        if (zipFontPaths.length > 0 && resolvedTtf) {
+          for (const fontInnerPath of zipFontPaths) {
+            if (manualUserFont) {
+              replacements.set(fontInnerPath, resolvedTtf.buffer);
+              continue;
+            }
+            const origFontBuf = origEntries.get(fontInnerPath);
+            if (!origFontBuf) continue;
+            const insp = inspectFontBuffer(origFontBuf);
+            if (!insp.valid || insp.coveragePercent < 100) {
+              replacements.set(fontInnerPath, resolvedTtf.buffer);
+            }
+          }
+        } else if (zipWoffPaths.length > 0 && zipCssPaths.length > 0 && resolvedTtf) {
+          replacements.set('fonts/hokavh_vi.ttf', resolvedTtf.buffer);
+          for (const cssPath of zipCssPaths) {
+            const origCss = origEntries.get(cssPath)?.toString('utf8');
+            if (!origCss || !/@font-face/i.test(origCss)) continue;
+            const patchedCss = origCss.replace(
+              /url\((['"]?)[^)'"]+\.(?:woff2?|ttf|otf)\1\)/gi,
+              `url('fonts/hokavh_vi.ttf')`,
+            );
+            if (patchedCss !== origCss) {
+              replacements.set(cssPath, Buffer.from(patchedCss, 'utf8'));
             }
           }
         }
@@ -2031,11 +2190,11 @@ export async function buildLocalizationPackage(
       mode: 'add',
     });
 
-    if (copiedFontName) {
+    if (copiedFontName && effectiveFontPath) {
       const fontRel = `hokavh_fonts/${copiedFontName}`;
       const fontDest = join(payloadDir, fontRel);
       await mkdir(dirname(fontDest), { recursive: true });
-      await copyFile(input.fontFilePath!, fontDest);
+      await copyFile(effectiveFontPath, fontDest);
       manifestFiles.push({
         packageRelative: fontRel,
         gameRelative: fontRel,

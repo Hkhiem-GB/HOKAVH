@@ -105,6 +105,23 @@ async function readCentralDirectory(
   return entries;
 }
 
+export async function listZipEntryNames(
+  zipPath: string,
+): Promise<Array<{ fileName: string; uncompressedSize: number }>> {
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    const fileStat = await stat(zipPath);
+    if (!fileStat.isFile()) return [];
+    handle = await open(zipPath, 'r');
+    const entries = await readCentralDirectory(handle, fileStat.size);
+    return entries.map((e) => ({ fileName: e.fileName, uncompressedSize: e.uncompressedSize }));
+  } catch {
+    return [];
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
 export async function readZipMatchedEntries(
   zipPath: string,
   predicate: (fileName: string, uncompressedSize: number) => boolean,
@@ -194,9 +211,64 @@ export async function patchZipEntries(
     }> = [];
 
     const lfhHeaderRead = Buffer.alloc(30);
+    const seenNames = new Set<string>();
+
+    const appendRecord = async (record: {
+      fileName: string;
+      flags: number;
+      method: number;
+      dosTime: number;
+      dosDate: number;
+      crc: number;
+      compressedSize: number;
+      uncompressedSize: number;
+      externalAttributes: number;
+      payloadBuf: Buffer;
+    }) => {
+      const nameBuf = Buffer.from(record.fileName, 'utf8');
+      const lfhOut = Buffer.alloc(30 + nameBuf.length);
+      lfhOut.writeUInt32LE(0x04034b50, 0);
+      lfhOut.writeUInt16LE(20, 4);
+      lfhOut.writeUInt16LE(record.flags, 6);
+      lfhOut.writeUInt16LE(record.method, 8);
+      lfhOut.writeUInt16LE(record.dosTime, 10);
+      lfhOut.writeUInt16LE(record.dosDate, 12);
+      lfhOut.writeUInt32LE(record.crc, 14);
+      lfhOut.writeUInt32LE(record.compressedSize, 18);
+      lfhOut.writeUInt32LE(record.uncompressedSize, 22);
+      lfhOut.writeUInt16LE(nameBuf.length, 26);
+      lfhOut.writeUInt16LE(0, 28);
+      nameBuf.copy(lfhOut, 30);
+
+      const entryOffset = writeOffset;
+      await dstHandle!.write(lfhOut, 0, lfhOut.length, writeOffset);
+      writeOffset += lfhOut.length;
+
+      if (record.payloadBuf.length > 0) {
+        await dstHandle!.write(record.payloadBuf, 0, record.payloadBuf.length, writeOffset);
+        writeOffset += record.payloadBuf.length;
+      }
+
+      writtenCentralRecords.push({
+        meta: {
+          fileName: record.fileName,
+          compressionMethod: record.method,
+          crc32: record.crc,
+          compressedSize: record.compressedSize,
+          uncompressedSize: record.uncompressedSize,
+          localHeaderOffset: entryOffset,
+          flags: record.flags,
+          dosTime: record.dosTime,
+          dosDate: record.dosDate,
+          externalAttributes: record.externalAttributes,
+        },
+        nameBuf,
+        newOffset: entryOffset,
+      });
+    };
 
     for (const entry of entries) {
-      const nameBuf = Buffer.from(entry.fileName, 'utf8');
+      seenNames.add(entry.fileName);
       const replacement = normalizedReplacements.get(entry.fileName);
 
       let flags = (entry.flags & ~0x08) | 0x0800; // Bỏ data-descriptor bit, bật UTF-8
@@ -230,41 +302,37 @@ export async function patchZipEntries(
         flags = entry.flags & ~0x08;
       }
 
-      const lfhOut = Buffer.alloc(30 + nameBuf.length);
-      lfhOut.writeUInt32LE(0x04034b50, 0);
-      lfhOut.writeUInt16LE(20, 4);
-      lfhOut.writeUInt16LE(flags, 6);
-      lfhOut.writeUInt16LE(method, 8);
-      lfhOut.writeUInt16LE(entry.dosTime, 10);
-      lfhOut.writeUInt16LE(entry.dosDate, 12);
-      lfhOut.writeUInt32LE(crc, 14);
-      lfhOut.writeUInt32LE(compressedSize, 18);
-      lfhOut.writeUInt32LE(uncompressedSize, 22);
-      lfhOut.writeUInt16LE(nameBuf.length, 26);
-      lfhOut.writeUInt16LE(0, 28);
-      nameBuf.copy(lfhOut, 30);
-
-      const entryOffset = writeOffset;
-      await dstHandle.write(lfhOut, 0, lfhOut.length, writeOffset);
-      writeOffset += lfhOut.length;
-
-      if (payloadBuf.length > 0) {
-        await dstHandle.write(payloadBuf, 0, payloadBuf.length, writeOffset);
-        writeOffset += payloadBuf.length;
-      }
-
-      writtenCentralRecords.push({
-        meta: {
-          ...entry,
-          flags,
-          compressionMethod: method,
-          crc32: crc,
-          compressedSize,
-          uncompressedSize,
-        },
-        nameBuf,
-        newOffset: entryOffset,
+      await appendRecord({
+        fileName: entry.fileName,
+        flags,
+        method,
+        dosTime: entry.dosTime,
+        dosDate: entry.dosDate,
+        crc,
+        compressedSize,
+        uncompressedSize,
+        externalAttributes: entry.externalAttributes,
+        payloadBuf,
       });
+    }
+
+    // Thêm các tệp mới vào gói nén (ví dụ ảnh SpriteFont mở rộng tiếng Việt)
+    for (const [newName, newBuf] of normalizedReplacements.entries()) {
+      if (seenNames.has(newName)) continue;
+      const payloadBuf = deflateRawSync(newBuf);
+      await appendRecord({
+        fileName: newName,
+        flags: 0x0800,
+        method: 8,
+        dosTime: 0,
+        dosDate: 0x5421,
+        crc: computeCrc32(newBuf),
+        compressedSize: payloadBuf.length,
+        uncompressedSize: newBuf.length,
+        externalAttributes: 0,
+        payloadBuf,
+      });
+      patchedCount += 1;
     }
 
     const cdStartOffset = writeOffset;

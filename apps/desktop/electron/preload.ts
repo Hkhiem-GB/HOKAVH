@@ -131,6 +131,9 @@ const hokavhAPI = {
 
   inspectFontFile: (fontPath: string) => ipcRenderer.invoke('font:inspect-file', fontPath),
 
+  auditGameFonts: (params: { gamePath: string; engine: string }) =>
+    ipcRenderer.invoke('font:audit-game', params),
+
   createGameBackup: (params: { gameName: string; gamePath: string; backupsDir: string }) =>
     ipcRenderer.invoke('backup:create', params),
 
