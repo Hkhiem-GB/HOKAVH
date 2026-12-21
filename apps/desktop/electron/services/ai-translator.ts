@@ -1,5 +1,8 @@
+import { parseTranslationsJson } from './ai-json-parser';
 import { getEnvConfig } from './env';
 import { getGoogleAccountStatus, getValidGoogleAccessToken } from './google-auth';
+
+export { parseTranslationsJson };
 
 export type TranslateEntryInput = {
   id: string;
@@ -104,47 +107,6 @@ function buildUserPromptWithShortIds(entries: TranslateEntryInput[]): {
   };
 }
 
-function parseTranslationsJson(
-  rawText: string,
-  indexToRealId: Map<string, string>,
-): TranslatedItemResult[] {
-  const cleaned = rawText
-    .trim()
-    .replace(/^```json\s*/i, '')
-    .replace(/^```\s*/i, '')
-    .replace(/```$/i, '')
-    .trim();
-
-  const parsed = JSON.parse(cleaned) as {
-    translations?: Array<{ id?: string | number; target?: string }>;
-  };
-
-  if (!Array.isArray(parsed.translations)) {
-    throw new Error('Phản hồi từ AI không đúng định dạng JSON mong đợi.');
-  }
-
-  const map = new Map<string, string>();
-  for (const item of parsed.translations) {
-    if ((typeof item.id === 'string' || typeof item.id === 'number') && typeof item.target === 'string') {
-      const realId = indexToRealId.get(String(item.id).trim());
-      if (realId) {
-        map.set(realId, item.target);
-      }
-    }
-  }
-
-  const results: TranslatedItemResult[] = [];
-  for (const realId of indexToRealId.values()) {
-    if (map.has(realId)) {
-      results.push({
-        id: realId,
-        target: map.get(realId) ?? '',
-      });
-    }
-  }
-  return results;
-}
-
 async function translateWithOpenAI(req: TranslateBatchRequest): Promise<TranslatedItemResult[]> {
   const env = getEnvConfig();
   const apiKey = req.openaiApiKey?.trim() || env.openaiApiKey;
@@ -207,9 +169,12 @@ async function callGeminiEndpoint(
     headers.Authorization = `Bearer ${oauthToken}`;
   }
 
+  const isLegacyGemini1 = /^gemini-1\./i.test(safeModelId);
+  const maxOutputTokens = isLegacyGemini1 ? 8192 : 32768;
+
   const response = await fetch(endpoint, {
     method: 'POST',
-    signal: AbortSignal.timeout(45_000),
+    signal: AbortSignal.timeout(90_000),
     headers,
     body: JSON.stringify({
       systemInstruction: {
@@ -223,7 +188,7 @@ async function callGeminiEndpoint(
       ],
       generationConfig: {
         temperature: 0.25,
-        maxOutputTokens: 8192,
+        maxOutputTokens,
         responseMimeType: 'application/json',
       },
     }),
@@ -309,14 +274,17 @@ async function translateWithGemini(
 
   const payload = JSON.parse(res.text) as {
     candidates?: Array<{
+      finishReason?: string;
       content?: {
-        parts?: Array<{ text?: string }>;
+        parts?: Array<{ text?: string; thought?: boolean }>;
       };
     }>;
   };
 
-  const rawText = payload.candidates?.[0]?.content?.parts
-    ?.map((part) => part.text ?? '')
+  const parts = payload.candidates?.[0]?.content?.parts ?? [];
+  const answerParts = parts.filter((part) => !part.thought && typeof part.text === 'string');
+  const rawText = (answerParts.length > 0 ? answerParts : parts)
+    .map((part) => part.text ?? '')
     .join('')
     .trim();
 
@@ -340,6 +308,36 @@ async function runSingleProviderBatch(
   return translateWithGemini(req);
 }
 
+async function runBatchWithSplitRecovery(
+  req: TranslateBatchRequest,
+): Promise<{ results: TranslatedItemResult[]; usedModel: string }> {
+  try {
+    return await runSingleProviderBatch(req);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isRecoverableSplitError =
+      /json|syntax|unterminated|unexpected|max_tokens|timeout|abort|cắt/i.test(msg);
+    if (!isRecoverableSplitError || req.entries.length <= 1) {
+      throw err;
+    }
+
+    const mid = Math.ceil(req.entries.length / 2);
+    const first = await runBatchWithSplitRecovery({
+      ...req,
+      entries: req.entries.slice(0, mid),
+    });
+    const second = await runBatchWithSplitRecovery({
+      ...req,
+      model: first.usedModel,
+      entries: req.entries.slice(mid),
+    });
+    return {
+      usedModel: second.usedModel || first.usedModel,
+      results: [...first.results, ...second.results],
+    };
+  }
+}
+
 export async function translateEntriesWithAI(
   req: TranslateBatchRequest,
 ): Promise<TranslateBatchResponse> {
@@ -356,7 +354,7 @@ export async function translateEntriesWithAI(
   }
 
   const collected = new Map<string, string>();
-  const primary = await runSingleProviderBatch(req);
+  const primary = await runBatchWithSplitRecovery(req);
   let activeModel = primary.usedModel;
   for (const item of primary.results) {
     if (item.target.trim().length > 0) {

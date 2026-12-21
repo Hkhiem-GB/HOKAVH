@@ -836,7 +836,10 @@ function App() {
             return await window.hokavh.translateEntriesWithAI(payload);
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            const isTransient = /429|503|timeout|abort|fetch failed|reset/i.test(msg);
+            const isTransient =
+              /429|503|timeout|abort|fetch failed|reset|json|syntax|unterminated|unexpected|cắt/i.test(
+                msg,
+              );
             if (!isTransient) throw err;
 
             await new Promise((resolve) => window.setTimeout(resolve, 2500));
