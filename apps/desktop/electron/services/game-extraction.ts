@@ -15,8 +15,9 @@ import {
   decodeTextBuffer,
   readTextFileWithEncoding,
 } from './file-analyzer';
-import type { DetectedEncoding, FileCategory } from './file-analyzer';
+import type { DetectedDataFormat, DetectedEncoding, FileCategory, GameAnalysisSummary } from './file-analyzer';
 import { ocrImagesOfflineWindows } from './image-ocr';
+import { inspectPeBinary } from './pe-inspector';
 import {
   loadUnityMonoScriptNames,
   parseUnityAssetsFile,
@@ -1238,6 +1239,7 @@ function isExcludedTextFile(lowerRel: string, fileLower: string): boolean {
     fileLower.startsWith('license') ||
     fileLower.startsWith('copying') ||
     fileLower.startsWith('readme') ||
+    /^credits\.(?:txt|md|rst)$/i.test(fileLower) ||
     lowerRel.includes('steaminput/') ||
     lowerRel.includes('_burstdebuginformation_donotship/') ||
     lowerRel.includes('/easyanticheat/') ||
@@ -1331,6 +1333,7 @@ function extractEntriesFromTextContent(
   entries: ExtractedTextItem[],
   spriteFontCharset?: string,
   parserConfig?: ExtractParserConfig,
+  detectedFormat?: DetectedDataFormat,
 ): boolean {
   const lower = relLabel.toLowerCase();
   let extractedFromFile = false;
@@ -1360,7 +1363,7 @@ function extractEntriesFromTextContent(
     }
   }
 
-  if (lower.endsWith('.po')) {
+  if (lower.endsWith('.po') || detectedFormat === 'po') {
     const poItems = parsePoEntries(content);
     for (const item of poItems) {
       if (shouldKeepText(item.idText, skipEmptyOrNumeric)) {
@@ -1373,8 +1376,20 @@ function extractEntriesFromTextContent(
         extractedFromFile = true;
       }
     }
-  } else if (lower.endsWith('.srt') || lower.endsWith('.vtt') || lower.endsWith('.ass')) {
-    const subFmt = lower.endsWith('.ass') ? 'ass' : lower.endsWith('.vtt') ? 'vtt' : 'srt';
+  } else if (
+    lower.endsWith('.srt') ||
+    lower.endsWith('.vtt') ||
+    lower.endsWith('.ass') ||
+    detectedFormat === 'srt' ||
+    detectedFormat === 'vtt' ||
+    detectedFormat === 'ass'
+  ) {
+    const subFmt =
+      lower.endsWith('.ass') || detectedFormat === 'ass'
+        ? 'ass'
+        : lower.endsWith('.vtt') || detectedFormat === 'vtt'
+          ? 'vtt'
+          : 'srt';
     const subs = extractSubtitleEntries(content, subFmt);
     for (const sub of subs) {
       if (shouldKeepText(sub.source, skipEmptyOrNumeric)) {
@@ -1387,7 +1402,7 @@ function extractEntriesFromTextContent(
         extractedFromFile = true;
       }
     }
-  } else if (lower.endsWith('.tscn') || lower.endsWith('.tres')) {
+  } else if (lower.endsWith('.tscn') || lower.endsWith('.tres') || detectedFormat === 'tscn') {
     const sceneItems = extractGodotSceneStrings(content);
     for (const item of sceneItems) {
       if (shouldKeepText(item.source, skipEmptyOrNumeric)) {
@@ -1424,7 +1439,7 @@ function extractEntriesFromTextContent(
         extractedFromFile = true;
       }
     });
-  } else if (lower.endsWith('.csv')) {
+  } else if (lower.endsWith('.csv') || detectedFormat === 'csv') {
     extractedFromFile = extractDelimitedTable(
       content,
       ',',
@@ -1433,7 +1448,7 @@ function extractEntriesFromTextContent(
       skipEmptyOrNumeric,
       entries,
     );
-  } else if (lower.endsWith('.tsv')) {
+  } else if (lower.endsWith('.tsv') || detectedFormat === 'tsv') {
     extractedFromFile = extractDelimitedTable(
       content,
       '\t',
@@ -1442,19 +1457,23 @@ function extractEntriesFromTextContent(
       skipEmptyOrNumeric,
       entries,
     );
-  } else if (lower.endsWith('.json')) {
-    const parsed = JSON.parse(content) as unknown;
-    const before = entries.length;
-    extractTextItemsFromJsonContent(
-      parsed,
-      relLabel,
-      skipEmptyOrNumeric,
-      entries,
-      spriteFontCharset,
-      parserConfig?.customJsonKeys,
-    );
-    extractedFromFile = entries.length > before;
-  } else if (lower.endsWith('.ini') || lower.endsWith('.cfg')) {
+  } else if (lower.endsWith('.json') || detectedFormat === 'json') {
+    try {
+      const parsed = JSON.parse(content) as unknown;
+      const before = entries.length;
+      extractTextItemsFromJsonContent(
+        parsed,
+        relLabel,
+        skipEmptyOrNumeric,
+        entries,
+        spriteFontCharset,
+        parserConfig?.customJsonKeys,
+      );
+      extractedFromFile = entries.length > before;
+    } catch {
+      extractedFromFile = false;
+    }
+  } else if (lower.endsWith('.ini') || lower.endsWith('.cfg') || detectedFormat === 'ini') {
     const lines = content.split(/\r?\n/);
     lines.forEach((rawLine, idx) => {
       const trimmed = rawLine.trim();
@@ -1475,7 +1494,7 @@ function extractEntriesFromTextContent(
         extractedFromFile = true;
       }
     });
-  } else if (lower.endsWith('.xml')) {
+  } else if (lower.endsWith('.xml') || detectedFormat === 'xml') {
     const matches = content.matchAll(/>([^<>]{2,400})</g);
     let idx = 0;
     for (const match of matches) {
@@ -1543,12 +1562,62 @@ function extractEntriesFromTextContent(
   return extractedFromFile;
 }
 
+const RUNTIME_PE_SKIP_RE =
+  /^(?:dxcompiler|dxil|d3d\d+|d3dcompiler.*|vcruntime.*|msvcp.*|msvcr.*|ucrtbase|concrt.*|api-ms-.*|ext-ms-.*|steam_api.*|steamclient.*|galaxy.*|eos_sdk.*|unityplayer|mono.*|libcef|cef.*|chrome_elf|ffmpeg.*|avcodec.*|avformat.*|avutil.*|swscale.*|nw|node|electron|python\d+|sqlite3|zlib.*|libpng.*|libcurl.*|openssl.*|libssl.*|libcrypto.*|unins.*|setup.*|crash.*|unitycrashhandler.*|notification_helper.*|vcredist.*|dxsetup.*)\.?(?:dll|exe)$/i;
+
+const STRUCTURED_TEXT_FORMATS = new Set<DetectedDataFormat>([
+  'json',
+  'xml',
+  'po',
+  'csv',
+  'tsv',
+  'ini',
+  'tscn',
+  'srt',
+  'vtt',
+  'ass',
+]);
+
+function buildGenericZeroEntriesNote(
+  engine: string,
+  analysis: GameAnalysisSummary | undefined,
+  peDiagnoses: Array<{ rel: string; runtimeHint: string | null; hasEmbeddedGodotPck: boolean }>,
+): string {
+  const archiveExts = Array.from(
+    new Set(
+      (analysis?.archives ?? [])
+        .map((a) => extname(a.relativePath).toLowerCase() || a.format)
+        .filter(Boolean),
+    ),
+  );
+
+  if (archiveExts.length > 0) {
+    return `Không trích xuất được chuỗi từ gói dữ liệu (${archiveExts.join(', ')}) của game ${engine}. Có thể gói lưu ở định dạng nhị phân riêng hoặc không chứa tệp ngôn ngữ mở. Bạn có thể thử Cấu hình Parser nâng cao hoặc nạp dữ liệu mẫu trong Trình biên tập.`;
+  }
+
+  const godotExe = peDiagnoses.find((p) => p.hasEmbeddedGodotPck);
+  if (godotExe) {
+    return `Phát hiện ${godotExe.rel} có nhúng gói Godot PCK bên trong tệp thực thi (.exe). Hiện HOKAVH mới trích xuất trực tiếp tệp .pck rời hoặc tệp văn bản mở; hãy thử chọn lại engine Godot nếu có .pck rời hoặc nạp dữ liệu mẫu trong Trình biên tập.`;
+  }
+
+  if (peDiagnoses.length > 0) {
+    const summary = peDiagnoses
+      .slice(0, 2)
+      .map((p) => (p.runtimeHint ? `${p.rel} (${p.runtimeHint})` : p.rel))
+      .join(', ');
+    return `Không tìm thấy tệp ngôn ngữ mở (.json, .po, .csv, .txt...) hay gói tài nguyên riêng. Game (${engine}) biên dịch văn bản trực tiếp vào mã nhị phân thực thi (${summary}), nên không thể trích xuất và đóng gói lại an toàn theo tệp rời. Nếu game có tệp dữ liệu riêng ở đuôi khác, hãy thử Cấu hình Parser nâng cao hoặc nạp dữ liệu mẫu trong Trình biên tập.`;
+  }
+
+  return `Không tìm thấy tệp ngôn ngữ mở (.json, .po, .csv, .xml, .txt...) trong thư mục game ${engine}. Nếu game dùng đuôi tệp riêng, hãy nhập ở mục Cấu hình Parser nâng cao hoặc nạp dữ liệu mẫu trong Trình biên tập.`;
+}
+
 async function extractGenericTextFiles(
   gamePath: string,
   engine: string,
   skipEmptyOrNumeric: boolean,
   parserConfig?: ExtractParserConfig,
   signal?: AbortSignal,
+  analysis?: GameAnalysisSummary,
 ): Promise<ExtractGameTextResult> {
   const baseExts = [
     '.po',
@@ -1578,15 +1647,44 @@ async function extractGenericTextFiles(
   const entries: ExtractedTextItem[] = [];
   const scannedFiles: string[] = [];
   const fileReports: ExtractionFileReport[] = [];
+  const processedRelPaths = new Set<string>();
 
-  for (const filePath of files) {
-    if (signal?.aborted) break;
-    const rel = relative(gamePath, filePath).replace(/\\/g, '/');
+  const processLooseTextFile = async (
+    filePath: string,
+    rel: string,
+    detectedFormat?: DetectedDataFormat,
+  ): Promise<void> => {
     const lowerRel = rel.toLowerCase();
+    processedRelPaths.add(lowerRel);
+
     const isCustomExt = normalizedCustomExts.some((ext) => lowerRel.endsWith(ext));
-    const isSubOrKs = /\.(srt|vtt|ass|ks|tscn|tres)$/i.test(lowerRel);
-    if (!isCustomExt && !isSubOrKs && !isLocalizationCandidateFile(rel)) {
-      continue;
+    const isSubOrKs =
+      /\.(srt|vtt|ass|ks|tscn|tres)$/i.test(lowerRel) ||
+      detectedFormat === 'srt' ||
+      detectedFormat === 'vtt' ||
+      detectedFormat === 'ass' ||
+      detectedFormat === 'tscn';
+    const isStructuredLoc =
+      detectedFormat !== undefined &&
+      STRUCTURED_TEXT_FORMATS.has(detectedFormat) &&
+      !isExcludedTextFile(lowerRel, basename(lowerRel));
+
+    if (
+      !isCustomExt &&
+      !isSubOrKs &&
+      !isLocalizationCandidateFile(rel) &&
+      !(isStructuredLoc && (detectedFormat === 'po' || detectedFormat === 'csv' || detectedFormat === 'tsv'))
+    ) {
+      if (isExcludedTextFile(lowerRel, basename(lowerRel))) {
+        fileReports.push({
+          file: rel,
+          format: detectedFormat || extname(lowerRel) || 'text',
+          status: 'skipped',
+          extractedCount: 0,
+          message: 'Tệp giấy phép / thông tin hệ thống (bỏ qua)',
+        });
+      }
+      return;
     }
 
     try {
@@ -1594,12 +1692,12 @@ async function extractGenericTextFiles(
       if (info.size > MAX_SINGLE_FILE_BYTES) {
         fileReports.push({
           file: rel,
-          format: extname(lowerRel) || 'text',
+          format: detectedFormat || extname(lowerRel) || 'text',
           status: 'skipped',
           extractedCount: 0,
           message: 'Vượt quá giới hạn 16 MB',
         });
-        continue;
+        return;
       }
       const decoded = await readTextFileWithEncoding(filePath, parserConfig?.encodingOverride);
       const before = entries.length;
@@ -1611,6 +1709,7 @@ async function extractGenericTextFiles(
           entries,
           undefined,
           parserConfig,
+          detectedFormat,
         )
       ) {
         scannedFiles.push(rel);
@@ -1618,26 +1717,54 @@ async function extractGenericTextFiles(
       const added = entries.length - before;
       fileReports.push({
         file: rel,
-        format: `${extname(lowerRel) || 'text'} (${decoded.encoding})`,
+        format: `${detectedFormat || extname(lowerRel) || 'text'} (${decoded.encoding})`,
         status: added > 0 ? 'ok' : 'skipped',
         extractedCount: added,
       });
     } catch (err) {
       fileReports.push({
         file: rel,
-        format: extname(lowerRel) || 'text',
+        format: detectedFormat || extname(lowerRel) || 'text',
         status: 'error',
         extractedCount: 0,
         message: err instanceof Error ? err.message : String(err),
       });
-      continue;
+    }
+  };
+
+  for (const filePath of files) {
+    if (signal?.aborted) break;
+    const rel = relative(gamePath, filePath).replace(/\\/g, '/');
+    await processLooseTextFile(filePath, rel);
+  }
+
+  // Quét bổ sung các tệp văn bản phát hiện qua chữ ký nội dung (file-analyzer) nhưng dùng đuôi mở rộng khác (.dat, .bin, .lang...)
+  if (!signal?.aborted && analysis?.textCandidates.length) {
+    for (const candidate of analysis.textCandidates) {
+      if (signal?.aborted) break;
+      const lowerRel = candidate.relativePath.toLowerCase();
+      if (processedRelPaths.has(lowerRel)) continue;
+      if (!STRUCTURED_TEXT_FORMATS.has(candidate.format) && !isLocalizationCandidateFile(candidate.relativePath)) {
+        continue;
+      }
+      await processLooseTextFile(candidate.fullPath, candidate.relativePath, candidate.format);
     }
   }
 
-  // Quét thêm bên trong các gói nén ZIP phổ biến (package.nw của NW.js/Construct, *.love...)
+  // Quét thêm bên trong các gói nén ZIP phổ biến (package.nw của NW.js/Construct, *.love, *.zip, *.pk3...)
   try {
-    const archivePaths = await collectFiles(gamePath, ['.nw', '.love'], 2);
-    for (const archivePath of archivePaths) {
+    const collectedZips = await collectFiles(gamePath, ['.nw', '.love', '.zip', '.pk3'], 3);
+    const zipArchiveMap = new Map<string, string>();
+    for (const p of collectedZips) {
+      zipArchiveMap.set(relative(gamePath, p).replace(/\\/g, '/').toLowerCase(), p);
+    }
+    for (const arch of analysis?.archives ?? []) {
+      if (arch.format === 'zip') {
+        zipArchiveMap.set(arch.relativePath.toLowerCase(), arch.fullPath);
+      }
+    }
+
+    for (const archivePath of zipArchiveMap.values()) {
       if (signal?.aborted) break;
       const archiveRel = relative(gamePath, archivePath).replace(/\\/g, '/');
       const zipEntries = await readZipMatchedEntries(
@@ -1716,11 +1843,59 @@ async function extractGenericTextFiles(
   } catch (err) {
     fileReports.push({
       file: gamePath,
-      format: 'NW/LOVE Archive',
+      format: 'ZIP/NW/LOVE Archive',
       status: 'error',
       extractedCount: 0,
       message: err instanceof Error ? err.message : String(err),
     });
+  }
+
+  // Kiểm tra tài nguyên PE RT_STRING & chẩn đoán tệp thực thi khi chưa có chuỗi mở (chỉ áp dụng cho engine không phải Unity/UE/...)
+  const peDiagnoses: Array<{ rel: string; runtimeHint: string | null; hasEmbeddedGodotPck: boolean }> = [];
+  if (!signal?.aborted && analysis && engine === 'Khác') {
+    const peFiles = analysis.files
+      .filter((f) => f.format === 'pe' && !RUNTIME_PE_SKIP_RE.test(basename(f.relativePath)))
+      .sort((a, b) => b.size - a.size);
+
+    for (const peFile of peFiles.slice(0, 6)) {
+      if (signal?.aborted) break;
+      const peInfo = await inspectPeBinary(peFile.fullPath);
+      if (!peInfo.isPe) continue;
+
+      let addedFromPe = 0;
+      for (const resItem of peInfo.stringResources) {
+        if (!shouldKeepText(resItem.text, skipEmptyOrNumeric)) continue;
+        entries.push({
+          id: randomUUID(),
+          file: peFile.relativePath,
+          context: `PE RT_STRING [${resItem.id}]`,
+          source: resItem.text,
+        });
+        addedFromPe += 1;
+      }
+
+      if (addedFromPe > 0) {
+        scannedFiles.push(peFile.relativePath);
+      }
+      peDiagnoses.push({
+        rel: peFile.relativePath,
+        runtimeHint: peInfo.runtimeHint,
+        hasEmbeddedGodotPck: peInfo.hasEmbeddedGodotPck,
+      });
+
+      fileReports.push({
+        file: peFile.relativePath,
+        format: peInfo.runtimeHint ? `PE (${peInfo.runtimeHint})` : 'PE Executable',
+        status: addedFromPe > 0 ? 'ok' : 'skipped',
+        extractedCount: addedFromPe,
+        message:
+          addedFromPe > 0
+            ? undefined
+            : peInfo.hasEmbeddedGodotPck
+              ? 'Nhúng Godot PCK bên trong tệp thực thi'
+              : 'Không có bảng chuỗi RT_STRING; văn bản biên dịch trong mã nhị phân',
+      });
+    }
   }
 
   return {
@@ -1731,7 +1906,7 @@ async function extractGenericTextFiles(
     note:
       entries.length > 0
         ? `Đã trích xuất toàn bộ ${entries.length} chuỗi từ ${scannedFiles.length} tệp ngôn ngữ (${engine}) — không giới hạn.`
-        : `Game ${engine} đang đóng gói văn bản trong tệp nhị phân (.assets / .pak / .pck) hoặc không có tệp ngôn ngữ dạng văn bản mở. Bạn vẫn có thể nạp dữ liệu mẫu trong Trình biên tập để kiểm tra quy trình dịch AI.`,
+        : buildGenericZeroEntriesNote(engine, analysis, peDiagnoses),
   };
 }
 
@@ -2796,6 +2971,7 @@ export async function extractGameText(params: {
       params.skipEmptyOrNumeric,
       parserConfig,
       signal,
+      analysis,
     );
   }
 

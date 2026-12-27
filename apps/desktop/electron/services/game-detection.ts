@@ -1069,6 +1069,23 @@ async function hasMagicPrefix(filePath: string, magicAscii: string): Promise<boo
   }
 }
 
+async function hasGodotEmbeddedPckTail(filePath: string): Promise<boolean> {
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    const fileStat = await stat(filePath);
+    if (!fileStat.isFile() || fileStat.size < 64) return false;
+    handle = await open(filePath, 'r');
+    const tailLen = Math.min(16, fileStat.size);
+    const buf = Buffer.alloc(tailLen);
+    const { bytesRead } = await handle.read(buf, 0, tailLen, fileStat.size - tailLen);
+    return bytesRead >= 4 && buf.subarray(0, bytesRead).includes('GDPC');
+  } catch {
+    return false;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
 async function detectGodot(
   rootPath: string,
   entries: DirectoryEntry[],
@@ -1089,8 +1106,20 @@ async function detectGodot(
     }
   }
 
-  if (!projectFile && !pckFile) return null;
-  const pckValid = pckFile ? await hasMagicPrefix(join(rootPath, pckFile.name), 'GDPC') : false;
+  let embeddedExe: DirectoryEntry | undefined;
+  if (!projectFile && !pckFile) {
+    for (const entry of entries) {
+      if (!entry.isFile || extname(entry.name).toLowerCase() !== '.exe') continue;
+      if (EXCLUDED_EXE_PATTERN.test(entry.name)) continue;
+      if (await hasGodotEmbeddedPckTail(join(rootPath, entry.name))) {
+        embeddedExe = entry;
+        break;
+      }
+    }
+  }
+
+  if (!projectFile && !pckFile && !embeddedExe) return null;
+  const pckValid = pckFile ? await hasMagicPrefix(join(rootPath, pckFile.name), 'GDPC') : Boolean(embeddedExe);
 
   const projectContent = projectFile ? await readTextFile(join(rootPath, projectFile.name)) : '';
   const name = extractQuotedValue(projectContent, /^\s*config\/name\s*=\s*"([^"]+)"/m);
@@ -1100,7 +1129,13 @@ async function detectGodot(
 
   return {
     path: rootPath,
-    name: name || (pckFile ? cleanName(basename(pckFile.name, extname(pckFile.name))) : ''),
+    name:
+      name ||
+      (pckFile
+        ? cleanName(basename(pckFile.name, extname(pckFile.name)))
+        : embeddedExe
+          ? cleanName(basename(embeddedExe.name, '.exe'))
+          : ''),
     engine: 'Godot',
     imageDataUrl: null,
     version,
@@ -1109,7 +1144,9 @@ async function detectGodot(
     notes: [
       projectFile
         ? 'Phát hiện file project.godot.'
-        : `Phát hiện gói Godot (${pckFile?.name}${pckValid ? ' · chữ ký GDPC' : ''}).`,
+        : embeddedExe
+          ? `Phát hiện gói Godot nhúng trực tiếp trong ${embeddedExe.name} (chữ ký GDPC).`
+          : `Phát hiện gói Godot (${pckFile?.name}${pckValid ? ' · chữ ký GDPC' : ''}).`,
       ...(name ? ['Đã đọc tên game từ project.godot.'] : []),
       ...(version ? [`Đọc được phiên bản ${version} từ project.godot.`] : []),
     ],

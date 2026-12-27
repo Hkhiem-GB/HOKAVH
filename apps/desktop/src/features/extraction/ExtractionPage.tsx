@@ -66,6 +66,7 @@ export default function ExtractionPage({
     null,
   );
   const [lastResultMessage, setLastResultMessage] = useState('');
+  const [lastResultHasEntries, setLastResultHasEntries] = useState(false);
   const [extractError, setExtractError] = useState('');
 
   const engineFiles = activeProject
@@ -90,6 +91,7 @@ export default function ExtractionPage({
     if (!activeProject) return;
     setIsExtracting(true);
     setLastResultMessage('');
+    setLastResultHasEntries(false);
     setExtractError('');
     setFileReports([]);
 
@@ -135,6 +137,7 @@ export default function ExtractionPage({
         onExtractComplete(activeProject.id, mapped);
       }
 
+      setLastResultHasEntries(result.entries.length > 0);
       setLastResultMessage(result.note);
     } catch (error) {
       setExtractError(
@@ -489,11 +492,13 @@ export default function ExtractionPage({
           {extractError && <div className="workspace-notice warning">{extractError}</div>}
 
           {lastResultMessage && (
-            <div className="workspace-notice success">
+            <div className={`workspace-notice ${lastResultHasEntries ? 'success' : 'warning'}`}>
               <div>{lastResultMessage}</div>
               <div style={{ marginTop: 10 }}>
                 <Button variant="secondary" size="sm" onClick={onOpenEditor}>
-                  Chuyển sang Trình biên tập bản dịch →
+                  {lastResultHasEntries
+                    ? 'Chuyển sang Trình biên tập bản dịch →'
+                    : 'Mở Trình biên tập (nạp dữ liệu mẫu) →'}
                 </Button>
               </div>
             </div>

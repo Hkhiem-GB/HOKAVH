@@ -118,6 +118,33 @@ export function resolveProjectWorkflowState(
     };
   }
 
+  if (project.pipelineStage === 'error') {
+    if (!hasExtracted) {
+      return {
+        currentStepIndex: 0,
+        badgeLabel: 'Chưa trích xuất được',
+        badgeVariant: 'warning',
+        steps: buildStepList(0, 'Không trích xuất được', 'Đang chờ trích xuất', false),
+        hasExtracted,
+        isFullyTranslated,
+        hasBuiltPackage,
+        isInstalled,
+      };
+    }
+
+    const errStepIndex: 0 | 1 | 2 | 3 = hasBuiltPackage ? 3 : isFullyTranslated ? 2 : 1;
+    return {
+      currentStepIndex: errStepIndex,
+      badgeLabel: 'Gặp lỗi xử lý',
+      badgeVariant: 'warning',
+      steps: buildStepList(errStepIndex, 'Gặp lỗi xử lý', 'Đang chờ', false),
+      hasExtracted,
+      isFullyTranslated,
+      hasBuiltPackage,
+      isInstalled,
+    };
+  }
+
   if (isInstalled) {
     return {
       currentStepIndex: 4,
