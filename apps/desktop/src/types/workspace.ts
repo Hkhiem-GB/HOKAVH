@@ -42,6 +42,14 @@ export type AutoPipelineStage =
   | 'done'
   | 'error';
 
+export type GameLocalizationBrief = {
+  gameOverview: string;
+  storyAndEmotion: string;
+  pronounsAndVoice: string;
+  uiAndTechnicalRules: string;
+  coreTerms: Array<{ source: string; target: string; note?: string }>;
+};
+
 export type LocalizationProject = {
   id: string;
   name: string;
@@ -50,6 +58,7 @@ export type LocalizationProject = {
   targetLanguage: string;
   profile: string;
   customStyleNote?: string;
+  localizationBrief?: GameLocalizationBrief;
   translationMode: TranslationMode;
   aiProvider?: AIProvider;
   aiModel?: string;

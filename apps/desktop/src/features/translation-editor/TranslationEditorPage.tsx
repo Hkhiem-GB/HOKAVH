@@ -3,6 +3,8 @@ import { Badge, Button, Card, PageHeader, Select } from '../../components/ui';
 import { ProjectBanner } from '../../components/ui/ProjectBanner';
 import { AI_PROVIDERS, TRANSLATION_STYLES } from '../../data/translation-styles';
 import {
+  buildNeighborContextMap,
+  buildSampleEntriesForBrief,
   buildTranslationPlan,
   chunkTranslationEntries,
 } from '../../utils/translation-memory';
@@ -10,6 +12,7 @@ import { validateTranslationEntry } from '../../utils/translation-validator';
 import type {
   AIProvider,
   AppSettings,
+  GameLocalizationBrief,
   GlossaryTerm,
   LocalizationProject,
   TranslationEntry,
@@ -34,6 +37,7 @@ type TranslationEditorPageProps = {
   ) => void;
   onUpdateEntry: (entryId: string, target: string, status: TranslationLineStatus) => void;
   onApplyBatchTranslations: (results: Array<{ id: string; target: string }>) => void;
+  onUpdateProjectBrief?: (projectId: string, brief: GameLocalizationBrief) => void;
   onAddSampleEntries: (projectId: string) => void;
   onGoToProjects: () => void;
   onGoToExtraction: () => void;
@@ -63,6 +67,7 @@ export default function TranslationEditorPage({
   onChangeTranslationMethod,
   onUpdateEntry,
   onApplyBatchTranslations,
+  onUpdateProjectBrief,
   onAddSampleEntries,
   onGoToProjects,
   onGoToExtraction,
@@ -153,8 +158,41 @@ export default function TranslationEditorPage({
     );
   };
 
+  const neighborMap = useMemo(() => buildNeighborContextMap(projectEntries), [projectEntries]);
+
+  const ensureProjectBrief = async (): Promise<GameLocalizationBrief | undefined> => {
+    if (!activeProject) return undefined;
+    if (activeProject.localizationBrief) return activeProject.localizationBrief;
+    if (!resolvedModel) return undefined;
+
+    const sampleEntries = buildSampleEntriesForBrief(projectEntries);
+    if (sampleEntries.length === 0) return undefined;
+
+    try {
+      const brief = await window.hokavh.analyzeGameLocalizationContext({
+        provider: activeProviderId,
+        model: resolvedModel,
+        sourceLanguage: activeProject.sourceLanguage,
+        targetLanguage: activeProject.targetLanguage,
+        styleName: activeProject.profile,
+        styleSummary: activeStyle?.summary,
+        customStyleNote: activeProject.customStyleNote,
+        gameName: activeProject.game.name,
+        engine: activeProject.game.engine,
+        sampleEntries,
+        openaiApiKey: settings.chatgptApiKey,
+        geminiApiKey: settings.geminiApiKey,
+      });
+      onUpdateProjectBrief?.(activeProject.id, brief);
+      return brief;
+    } catch {
+      return undefined;
+    }
+  };
+
   const runAITranslation = async (
     targetItems: Array<TranslationEntry & { draftTarget?: string }>,
+    briefOverride?: GameLocalizationBrief,
   ): Promise<{ count: number; results: Array<{ id: string; target: string }> }> => {
     if (!activeProject || targetItems.length === 0) return { count: 0, results: [] };
     if (!resolvedModel) {
@@ -175,6 +213,8 @@ export default function TranslationEditorPage({
         notes: term.notes,
       }));
 
+    const localizationBrief = briefOverride ?? activeProject.localizationBrief ?? (await ensureProjectBrief());
+
     const response = await window.hokavh.translateEntriesWithAI({
       provider: activeProviderId,
       model: resolvedModel,
@@ -184,13 +224,19 @@ export default function TranslationEditorPage({
       styleSummary: activeStyle?.summary,
       customStyleNote: activeProject.customStyleNote,
       gameName: activeProject.game.name,
-      entries: targetItems.map((item) => ({
-        id: item.id,
-        source: item.source,
-        context: item.context,
-        file: item.file,
-        ...(item.draftTarget ? { draftTarget: item.draftTarget } : {}),
-      })),
+      localizationBrief,
+      entries: targetItems.map((item) => {
+        const neighbor = neighborMap.get(item.id);
+        return {
+          id: item.id,
+          source: item.source,
+          context: item.context,
+          file: item.file,
+          ...(item.draftTarget ? { draftTarget: item.draftTarget } : {}),
+          ...(neighbor?.prevSource ? { prevSource: neighbor.prevSource } : {}),
+          ...(neighbor?.nextSource ? { nextSource: neighbor.nextSource } : {}),
+        };
+      }),
       glossary: projectGlossary,
       openaiApiKey: settings.chatgptApiKey,
       geminiApiKey: settings.geminiApiKey,
@@ -277,6 +323,7 @@ export default function TranslationEditorPage({
     setAutoProgress({ done: 0, total });
 
     try {
+      const brief = await ensureProjectBrief();
       if (plan.instantMatches.length > 0) {
         applyExpanded(plan.instantMatches);
       }
@@ -299,13 +346,13 @@ export default function TranslationEditorPage({
 
           let resOut: { count: number; results: Array<{ id: string; target: string }> };
           try {
-            resOut = await runAITranslation(chunk);
+            resOut = await runAITranslation(chunk, brief);
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             if (msg.includes('429')) {
               await new Promise((resolve) => window.setTimeout(resolve, 2500));
               if (cancelAutoRef.current) return false;
-              resOut = await runAITranslation(chunk);
+              resOut = await runAITranslation(chunk, brief);
             } else {
               throw err;
             }

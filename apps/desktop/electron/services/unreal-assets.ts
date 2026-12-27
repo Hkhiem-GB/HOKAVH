@@ -1491,6 +1491,8 @@ export function buildEmptyUnrealUtocBuffer(options?: {
   utoc.writeUInt32LE(0, 48); // DirectoryIndexSize
   utoc.writeUInt32LE(1, 52); // PartitionCount = 1 (đi kèm file .ucas rỗng 0 byte)
   utoc.writeBigUInt64LE(containerId, 56);
+  // PartitionSize = MAX_uint64 (unpartitioned single .ucas, khớp chuẩn UE5 TocVersion 2..8)
+  utoc.writeBigUInt64LE(0xffffffffffffffffn, 88);
 
   return {
     utoc,

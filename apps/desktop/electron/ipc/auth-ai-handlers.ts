@@ -1,7 +1,13 @@
 import { ipcMain } from 'electron';
 import { discoverAllAIModels } from '../services/ai-models';
-import { translateEntriesWithAI } from '../services/ai-translator';
-import type { TranslateBatchRequest } from '../services/ai-translator';
+import {
+  analyzeGameLocalizationContext,
+  translateEntriesWithAI,
+} from '../services/ai-translator';
+import type {
+  AnalyzeGameContextRequest,
+  TranslateBatchRequest,
+} from '../services/ai-translator';
 import { getEnvSummary, saveUserGoogleOAuthConfig } from '../services/env';
 import {
   getGoogleAccountStatus,
@@ -31,6 +37,12 @@ export function registerAuthAndAiHandlers(): void {
     'ai:get-models',
     async (_event, keys?: { openaiApiKey?: string; geminiApiKey?: string }) =>
       discoverAllAIModels(keys),
+  );
+
+  ipcMain.handle(
+    'ai:analyze-game-context',
+    async (_event, request: AnalyzeGameContextRequest) =>
+      analyzeGameLocalizationContext(request),
   );
 
   ipcMain.handle('ai:translate-entries', async (_event, request: TranslateBatchRequest) =>

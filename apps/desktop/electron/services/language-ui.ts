@@ -264,7 +264,7 @@ export function findUnrealSavedUserSettingsPaths(
   for (const proj of projectNames) {
     const trimmed = proj.trim();
     if (!trimmed) continue;
-    for (const variant of ['Windows', 'WindowsNoEditor']) {
+    for (const variant of ['Windows', 'WindowsNoEditor', 'WinGDK', 'WindowsClient']) {
       const candidate = join(localAppDataDir, trimmed, 'Saved', 'Config', variant, 'GameUserSettings.ini');
       const key = candidate.toLowerCase();
       if (!seen.has(key) && existsSync(candidate)) {
@@ -272,12 +272,12 @@ export function findUnrealSavedUserSettingsPaths(
         results.push(candidate);
       }
     }
-    // Hỗ trợ trường hợp Game/<ProjectName> có Config nhưng tên thư mục LocalAppData chỉ khác viết hoa
+    // Hỗ trợ trường hợp Game/<ProjectName> có Config nhưng tên thư mục LocalAppData chỉ khác viết hoa hoặc nền tảng WinGDK/Win*
     try {
       const projDir = join(localAppDataDir, trimmed, 'Saved', 'Config');
       if (existsSync(projDir)) {
         for (const sub of readdirSync(projDir, { withFileTypes: true })) {
-          if (!sub.isDirectory() || !/^Windows/i.test(sub.name)) continue;
+          if (!sub.isDirectory() || !/^(?:Windows|WinGDK)/i.test(sub.name)) continue;
           const candidate = join(projDir, sub.name, 'GameUserSettings.ini');
           const key = candidate.toLowerCase();
           if (!seen.has(key) && existsSync(candidate)) {

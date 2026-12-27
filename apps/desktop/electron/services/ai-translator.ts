@@ -1,36 +1,34 @@
 import { parseTranslationsJson } from './ai-json-parser';
+import {
+  buildSystemPrompt,
+  buildUserPromptWithShortIds,
+  classifyEntryForLocalization,
+  parseGameBriefJson,
+} from './ai-prompt-builder';
+import type {
+  AnalyzeGameContextRequest,
+  EntryLocalizationKind,
+  GameLocalizationBrief,
+  TranslateBatchRequest,
+  TranslateEntryInput,
+  TranslateGlossaryInput,
+} from './ai-prompt-builder';
 import { getEnvConfig } from './env';
 import { getGoogleAccountStatus, getValidGoogleAccessToken } from './google-auth';
 
-export { parseTranslationsJson };
-
-export type TranslateEntryInput = {
-  id: string;
-  source: string;
-  context: string;
-  file: string;
-  draftTarget?: string;
+export {
+  buildSystemPrompt,
+  classifyEntryForLocalization,
+  parseGameBriefJson,
+  parseTranslationsJson,
 };
-
-export type TranslateGlossaryInput = {
-  source: string;
-  target: string;
-  notes?: string;
-};
-
-export type TranslateBatchRequest = {
-  provider: 'chatgpt' | 'gemini';
-  model: string;
-  sourceLanguage: string;
-  targetLanguage: string;
-  styleName: string;
-  styleSummary?: string;
-  customStyleNote?: string;
-  gameName: string;
-  entries: TranslateEntryInput[];
-  glossary: TranslateGlossaryInput[];
-  openaiApiKey?: string;
-  geminiApiKey?: string;
+export type {
+  AnalyzeGameContextRequest,
+  EntryLocalizationKind,
+  GameLocalizationBrief,
+  TranslateBatchRequest,
+  TranslateEntryInput,
+  TranslateGlossaryInput,
 };
 
 export type TranslatedItemResult = {
@@ -44,91 +42,46 @@ export type TranslateBatchResponse = {
   results: TranslatedItemResult[];
 };
 
-function buildSystemPrompt(req: TranslateBatchRequest): string {
-  const glossaryLines =
-    req.glossary.length > 0
-      ? req.glossary
-          .slice(0, 60)
-          .map((g) => `- "${g.source}" => "${g.target}"${g.notes ? ` (${g.notes})` : ''}`)
-          .join('\n')
-      : '(Không có thuật ngữ cố định)';
+const DEPRECATED_OR_NON_TEXT_GEMINI = new Set([
+  'gemini-4-argon',
+  'gemini-2.5-flash',
+  'gemini-2.5-pro',
+  'gemini-2.5-flash-lite',
+]);
 
-  const styleDetail = [req.styleSummary, req.customStyleNote].filter(Boolean).join(' | ');
+const GEMINI_FALLBACK_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-flash-lite-latest',
+  'gemini-3.1-flash-lite',
+];
 
-  const hasDrafts = req.entries.some((e) => Boolean(e.draftTarget?.trim()));
-  const draftRule = hasDrafts
-    ? [
-        '5. Tái sử dụng theo ngữ cảnh (khi mục có trường "draft"):',
-        '   - "draft" là bản dịch sẵn có của cùng câu gốc từ ngữ cảnh khác. Hãy đối chiếu "draft" với "context" và "file" của mục này.',
-        '   - Nếu "draft" đã đúng nghĩa, tự nhiên và hợp ngữ cảnh mới, HÃY GIỮ NGUYÊN "draft" làm "target".',
-        '   - Nếu "draft" chưa hợp ngữ cảnh mới (ví dụ khác loại từ danh từ/động từ, khác đối tượng/xưng hô hoặc sắc thái), hãy chỉnh sửa lại "target" cho thật hợp lý.',
-      ]
-    : [];
-
-  return [
-    `Bạn là chuyên gia bản địa hóa (Việt hóa) game "${req.gameName}".`,
-    `Nhiệm vụ: Dịch các chuỗi văn bản từ "${req.sourceLanguage}" sang "${req.targetLanguage}".`,
-    `Phong cách dịch bắt buộc: "${req.styleName}"${styleDetail ? ` — ${styleDetail}` : ''}.`,
-    '',
-    'Quy tắc bắt buộc:',
-    '1. Giữ nguyên tuyệt đối các biến code, thẻ màu, ký tự xuống dòng như {player}, {0}, %s, %d, \\n, <color=...>, [b]...[/b].',
-    '2. Xử lý Giao diện Chọn Ngôn ngữ (Language Selector):',
-    '   - LUÔN giữ nguyên ý nghĩa của Tiếng Anh ("English" dịch là "Tiếng Anh" hoặc giữ nguyên "English" nếu đó là nhãn tên ngôn ngữ), TUYỆT ĐỐI KHÔNG đổi mục chọn Tiếng Anh thành "Tiếng Việt". Việc thêm nút "Tiếng Việt" mới hoặc thay thế ngôn ngữ cuối cùng thành "Tiếng Việt" sẽ do bộ đóng gói xử lý theo khả năng của từng game engine.',
-    '   - Giữ nguyên hoặc dịch bình thường các tên ngôn ngữ khác (French, Spanish, Japanese...).',
-    '3. Tuân thủ đúng Bảng thuật ngữ sau (nếu xuất hiện trong câu):',
-    glossaryLines,
-    '4. BẮT BUỘC dịch đầy đủ 100% tất cả các mục theo đúng "id" được gửi lên (kể cả từ đơn ngắn). Chỉ trả về JSON hợp lệ theo đúng cấu trúc: {"translations": [{"id": "...", "target": "..."}]}. Không thêm giải thích hay markdown.',
-    ...draftRule,
-  ].join('\n');
-}
-
-function buildUserPromptWithShortIds(entries: TranslateEntryInput[]): {
-  prompt: string;
-  indexToRealId: Map<string, string>;
-} {
-  const indexToRealId = new Map<string, string>();
-  const items = entries.map((e, idx) => {
-    const shortId = String(idx);
-    indexToRealId.set(shortId, e.id);
-    const payload: Record<string, string> = {
-      id: shortId,
-      file: e.file,
-      context: e.context,
-      source: e.source,
-    };
-    if (e.draftTarget?.trim()) {
-      payload.draft = e.draftTarget.trim();
-    }
-    return payload;
-  });
-  return {
-    prompt: JSON.stringify({ items }),
-    indexToRealId,
-  };
-}
-
-async function translateWithOpenAI(req: TranslateBatchRequest): Promise<TranslatedItemResult[]> {
+async function requestOpenAIJson(params: {
+  model: string;
+  systemPrompt: string;
+  userPrompt: string;
+  temperature: number;
+  openaiApiKey?: string;
+}): Promise<string> {
   const env = getEnvConfig();
-  const apiKey = req.openaiApiKey?.trim() || env.openaiApiKey;
+  const apiKey = params.openaiApiKey?.trim() || env.openaiApiKey;
   if (!apiKey) {
     throw new Error('Chưa có OpenAI / ChatGPT API Key. Hãy nhập trong phần Cài đặt.');
   }
 
-  const { prompt, indexToRealId } = buildUserPromptWithShortIds(req.entries);
-
   const response = await fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
+    signal: AbortSignal.timeout(90_000),
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${apiKey}`,
     },
     body: JSON.stringify({
-      model: req.model,
-      temperature: 0.25,
+      model: params.model,
+      temperature: params.temperature,
       response_format: { type: 'json_object' },
       messages: [
-        { role: 'system', content: buildSystemPrompt(req) },
-        { role: 'user', content: prompt },
+        { role: 'system', content: params.systemPrompt },
+        { role: 'user', content: params.userPrompt },
       ],
     }),
   });
@@ -144,16 +97,16 @@ async function translateWithOpenAI(req: TranslateBatchRequest): Promise<Translat
 
   const content = payload.choices?.[0]?.message?.content;
   if (!content) {
-    throw new Error('ChatGPT API không trả về nội dung dịch.');
+    throw new Error('ChatGPT API không trả về nội dung.');
   }
-
-  return parseTranslationsJson(content, indexToRealId);
+  return content;
 }
 
 async function callGeminiEndpoint(
   modelId: string,
-  req: TranslateBatchRequest,
+  systemPrompt: string,
   userPrompt: string,
+  temperature: number,
   apiKey: string,
   oauthToken: string | null,
 ): Promise<{ ok: boolean; status: number; text: string }> {
@@ -178,7 +131,7 @@ async function callGeminiEndpoint(
     headers,
     body: JSON.stringify({
       systemInstruction: {
-        parts: [{ text: buildSystemPrompt(req) }],
+        parts: [{ text: systemPrompt }],
       },
       contents: [
         {
@@ -187,7 +140,7 @@ async function callGeminiEndpoint(
         },
       ],
       generationConfig: {
-        temperature: 0.25,
+        temperature,
         maxOutputTokens,
         responseMimeType: 'application/json',
       },
@@ -201,24 +154,15 @@ async function callGeminiEndpoint(
   };
 }
 
-const DEPRECATED_OR_NON_TEXT_GEMINI = new Set([
-  'gemini-4-argon',
-  'gemini-2.5-flash',
-  'gemini-2.5-pro',
-  'gemini-2.5-flash-lite',
-]);
-
-const GEMINI_FALLBACK_MODELS = [
-  'gemini-3.5-flash-lite',
-  'gemini-flash-lite-latest',
-  'gemini-3.1-flash-lite',
-];
-
-async function translateWithGemini(
-  req: TranslateBatchRequest,
-): Promise<{ results: TranslatedItemResult[]; usedModel: string }> {
+async function requestGeminiJson(params: {
+  model: string;
+  systemPrompt: string;
+  userPrompt: string;
+  temperature: number;
+  geminiApiKey?: string;
+}): Promise<{ rawText: string; usedModel: string }> {
   const env = getEnvConfig();
-  const apiKey = req.geminiApiKey?.trim() || env.geminiApiKey;
+  const apiKey = params.geminiApiKey?.trim() || env.geminiApiKey;
   const googleAccount = apiKey ? null : await getGoogleAccountStatus();
   const oauthToken =
     !apiKey && googleAccount?.hasGeminiScope ? await getValidGoogleAccessToken() : null;
@@ -229,7 +173,7 @@ async function translateWithGemini(
     );
   }
 
-  let initialModel = req.model.replace(/^models\//, '');
+  let initialModel = params.model.replace(/^models\//, '');
   if (
     DEPRECATED_OR_NON_TEXT_GEMINI.has(initialModel.toLowerCase()) ||
     /(tts|image|nano-banana|lyria|omni|transcribe|robotics|computer-use|deep-research|antigravity)/i.test(
@@ -244,12 +188,17 @@ async function translateWithGemini(
   let lastError = 'Gemini API không phản hồi.';
   let succeededRes: { ok: boolean; status: number; text: string } | null = null;
 
-  const { prompt, indexToRealId } = buildUserPromptWithShortIds(req.entries);
-
   for (const candidate of candidateOrder) {
     usedModel = candidate;
     try {
-      const res = await callGeminiEndpoint(candidate, req, prompt, apiKey, oauthToken);
+      const res = await callGeminiEndpoint(
+        candidate,
+        params.systemPrompt,
+        params.userPrompt,
+        params.temperature,
+        apiKey,
+        oauthToken,
+      );
       if (res.ok) {
         succeededRes = res;
         break;
@@ -270,9 +219,8 @@ async function translateWithGemini(
   if (!succeededRes) {
     throw new Error(lastError);
   }
-  const res = succeededRes;
 
-  const payload = JSON.parse(res.text) as {
+  const payload = JSON.parse(succeededRes.text) as {
     candidates?: Array<{
       finishReason?: string;
       content?: {
@@ -289,23 +237,102 @@ async function translateWithGemini(
     .trim();
 
   if (!rawText) {
-    throw new Error('Gemini API không trả về nội dung dịch.');
+    throw new Error('Gemini API không trả về nội dung.');
   }
 
-  return {
-    results: parseTranslationsJson(rawText, indexToRealId),
-    usedModel,
-  };
+  return { rawText, usedModel };
+}
+
+/**
+ * Phân tích trước bối cảnh, cốt truyện, tông cảm xúc, xưng hô và thuật ngữ đặc thù của game từ các dòng mẫu.
+ */
+export async function analyzeGameLocalizationContext(
+  req: AnalyzeGameContextRequest,
+): Promise<GameLocalizationBrief> {
+  if (!req.model.trim() || req.sampleEntries.length === 0) {
+    return {
+      gameOverview: '',
+      storyAndEmotion: '',
+      pronounsAndVoice: '',
+      uiAndTechnicalRules: '',
+      coreTerms: [],
+    };
+  }
+
+  const styleDetail = [req.styleSummary, req.customStyleNote].filter(Boolean).join(' | ');
+  const systemPrompt = [
+    `Bạn là Giám đốc Bản địa hóa (Localization Director) tiếng Việt cho game "${req.gameName}"${req.engine ? ` (${req.engine})` : ''}.`,
+    `Ngôn ngữ nguồn: ${req.sourceLanguage} -> Đích: ${req.targetLanguage}. Phong cách mục tiêu: "${req.styleName}"${styleDetail ? ` (${styleDetail})` : ''}.`,
+    'Hãy đọc kỹ tên game cùng các câu mẫu trích xuất từ game để xây dựng Hồ sơ Ngữ cảnh (Localization Bible) ngắn gọn, chính xác, phục vụ AI dịch hàng nghìn câu tiếp theo thật sát nghĩa, đúng cảm xúc và chuyên nghiệp.',
+    'Trả về DUY NHẤT JSON hợp lệ theo schema:',
+    '{',
+    '  "gameOverview": "1-2 câu mô tả thể loại, thế giới, bối cảnh và tính chất cốt lõi của game",',
+    '  "storyAndEmotion": "1-2 câu về mạch truyện, bầu không khí, cảm xúc chủ đạo cần truyền tải",',
+    '  "pronounsAndVoice": "Quy ước xưng hô tiếng Việt theo vai vế nhân vật/người chơi/hệ thống và nhịp điệu thoại",',
+    '  "uiAndTechnicalRules": "Hướng dẫn dịch gọn UI nút bấm và chuẩn thuật ngữ chuyên ngành/kỹ thuật phù hợp game này",',
+    '  "coreTerms": [{"source": "tên riêng hoặc thuật ngữ gốc", "target": "cách dịch/giữ nguyên thống nhất", "note": "ngữ cảnh ngắn"}]',
+    '}',
+  ].join('\n');
+
+  const userPrompt = JSON.stringify({
+    gameName: req.gameName,
+    engine: req.engine ?? '',
+    samples: req.sampleEntries.slice(0, 70),
+  });
+
+  const rawText =
+    req.provider === 'chatgpt'
+      ? await requestOpenAIJson({
+          model: req.model,
+          systemPrompt,
+          userPrompt,
+          temperature: 0.2,
+          openaiApiKey: req.openaiApiKey,
+        })
+      : (
+          await requestGeminiJson({
+            model: req.model,
+            systemPrompt,
+            userPrompt,
+            temperature: 0.2,
+            geminiApiKey: req.geminiApiKey,
+          })
+        ).rawText;
+
+  return parseGameBriefJson(rawText);
 }
 
 async function runSingleProviderBatch(
   req: TranslateBatchRequest,
 ): Promise<{ results: TranslatedItemResult[]; usedModel: string }> {
+  const systemPrompt = buildSystemPrompt(req);
+  const { prompt, indexToRealId } = buildUserPromptWithShortIds(req.entries);
+
   if (req.provider === 'chatgpt') {
-    const results = await translateWithOpenAI(req);
-    return { results, usedModel: req.model };
+    const rawText = await requestOpenAIJson({
+      model: req.model,
+      systemPrompt,
+      userPrompt: prompt,
+      temperature: 0.3,
+      openaiApiKey: req.openaiApiKey,
+    });
+    return {
+      results: parseTranslationsJson(rawText, indexToRealId),
+      usedModel: req.model,
+    };
   }
-  return translateWithGemini(req);
+
+  const res = await requestGeminiJson({
+    model: req.model,
+    systemPrompt,
+    userPrompt: prompt,
+    temperature: 0.3,
+    geminiApiKey: req.geminiApiKey,
+  });
+  return {
+    results: parseTranslationsJson(res.rawText, indexToRealId),
+    usedModel: res.usedModel,
+  };
 }
 
 async function runBatchWithSplitRecovery(

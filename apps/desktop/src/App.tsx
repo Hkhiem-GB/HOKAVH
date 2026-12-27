@@ -5,6 +5,8 @@ import { Badge, Button, Card, PageHeader } from './components/ui';
 import { ENGINE_CAPABILITIES } from './data/engine-capabilities';
 import { TRANSLATION_STYLES } from './data/translation-styles';
 import {
+  buildNeighborContextMap,
+  buildSampleEntriesForBrief,
   buildTranslationPlan,
   chunkTranslationEntries,
 } from './utils/translation-memory';
@@ -27,6 +29,7 @@ import type {
   BuiltPackageRecord,
   FontConfig,
   Game,
+  GameLocalizationBrief,
   GlossaryTerm,
   LocalizationProject,
   TranslationEntry,
@@ -740,6 +743,47 @@ function App() {
             notes: term.notes,
           }));
 
+        let activeBrief: GameLocalizationBrief | undefined = targetProject.localizationBrief;
+        if (!activeBrief) {
+          const sampleEntries = buildSampleEntriesForBrief(workingEntries);
+          if (sampleEntries.length > 0) {
+            patchProjectMeta(projectId, {
+              pipelineStage: 'translating',
+              pipelineNote: `Bước 2/2: Đang tìm hiểu nội dung game "${targetProject.game.name}", cốt truyện & cảm xúc để dịch sát nghĩa...`,
+            });
+            try {
+              activeBrief = await window.hokavh.analyzeGameLocalizationContext({
+                provider: providerId,
+                model: resolvedModel,
+                sourceLanguage: targetProject.sourceLanguage,
+                targetLanguage: targetProject.targetLanguage,
+                styleName: targetProject.profile,
+                styleSummary: activeStyle?.summary,
+                customStyleNote: targetProject.customStyleNote,
+                gameName: targetProject.game.name,
+                engine: targetProject.game.engine,
+                sampleEntries,
+                openaiApiKey: settings.chatgptApiKey,
+                geminiApiKey: settings.geminiApiKey,
+              });
+              patchProjectMeta(projectId, { localizationBrief: activeBrief });
+            } catch {
+              // Tiếp tục dịch bình thường nếu bước phân tích ngữ cảnh tạm thời lỗi
+            }
+          }
+        }
+
+        if (cancelAutoProjectsRef.current.has(projectId)) {
+          patchProjectMeta(projectId, {
+            status: 'paused',
+            pipelineStage: 'idle',
+            pipelineNote: `Đã tạm dừng ở 0/${workingEntries.length} dòng. Hồ sơ ngữ cảnh game đã được lưu.`,
+            estimatedFinishAt: undefined,
+          });
+          return;
+        }
+
+        const neighborMap = buildNeighborContextMap(workingEntries);
         const plan = buildTranslationPlan(untranslated, workingEntries);
         const sourceDraftMap = new Map<string, string>();
         for (const item of workingEntries) {
@@ -820,13 +864,19 @@ function App() {
             styleSummary: activeStyle?.summary,
             customStyleNote: targetProject.customStyleNote,
             gameName: targetProject.game.name,
-            entries: subEntries.map((item) => ({
-              id: item.id,
-              source: item.source,
-              context: item.context,
-              file: item.file,
-              ...(item.draftTarget ? { draftTarget: item.draftTarget } : {}),
-            })),
+            localizationBrief: activeBrief,
+            entries: subEntries.map((item) => {
+              const neighbor = neighborMap.get(item.id);
+              return {
+                id: item.id,
+                source: item.source,
+                context: item.context,
+                file: item.file,
+                ...(item.draftTarget ? { draftTarget: item.draftTarget } : {}),
+                ...(neighbor?.prevSource ? { prevSource: neighbor.prevSource } : {}),
+                ...(neighbor?.nextSource ? { nextSource: neighbor.nextSource } : {}),
+              };
+            }),
             glossary: projectGlossary,
             openaiApiKey: settings.chatgptApiKey,
             geminiApiKey: settings.geminiApiKey,
@@ -1452,6 +1502,9 @@ function App() {
             onChangeTranslationMethod={handleChangeProjectTranslationMethod}
             onUpdateEntry={handleUpdateEntry}
             onApplyBatchTranslations={handleApplyBatchTranslations}
+            onUpdateProjectBrief={(projectId, brief) =>
+              patchProjectMeta(projectId, { localizationBrief: brief })
+            }
             onAddSampleEntries={handleAddSampleEntries}
             onGoToProjects={() => navigateTo('Dự án Việt hóa')}
             onGoToExtraction={() => navigateTo('Trích xuất dữ liệu')}

@@ -164,6 +164,9 @@ const hokavhAPI = {
   discoverAIModels: (keys?: { openaiApiKey?: string; geminiApiKey?: string }) =>
     ipcRenderer.invoke('ai:get-models', keys),
 
+  analyzeGameLocalizationContext: (request: unknown) =>
+    ipcRenderer.invoke('ai:analyze-game-context', request),
+
   translateEntriesWithAI: (request: unknown) => ipcRenderer.invoke('ai:translate-entries', request),
 };
 

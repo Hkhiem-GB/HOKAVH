@@ -180,6 +180,33 @@ declare global {
     message: string;
   };
 
+  type GameLocalizationBriefPayload = {
+    gameOverview: string;
+    storyAndEmotion: string;
+    pronounsAndVoice: string;
+    uiAndTechnicalRules: string;
+    coreTerms: Array<{ source: string; target: string; note?: string }>;
+  };
+
+  type AnalyzeGameContextPayload = {
+    provider: 'chatgpt' | 'gemini';
+    model: string;
+    sourceLanguage: string;
+    targetLanguage: string;
+    styleName: string;
+    styleSummary?: string;
+    customStyleNote?: string;
+    gameName: string;
+    engine?: string;
+    sampleEntries: Array<{
+      file: string;
+      context: string;
+      source: string;
+    }>;
+    openaiApiKey?: string;
+    geminiApiKey?: string;
+  };
+
   type TranslateBatchPayload = {
     provider: 'chatgpt' | 'gemini';
     model: string;
@@ -189,12 +216,15 @@ declare global {
     styleSummary?: string;
     customStyleNote?: string;
     gameName: string;
+    localizationBrief?: GameLocalizationBriefPayload;
     entries: Array<{
       id: string;
       source: string;
       context: string;
       file: string;
       draftTarget?: string;
+      prevSource?: string;
+      nextSource?: string;
     }>;
     glossary: Array<{
       source: string;
@@ -381,6 +411,9 @@ declare global {
         openaiApiKey?: string;
         geminiApiKey?: string;
       }) => Promise<AllAIModelsDiscovery>;
+      analyzeGameLocalizationContext: (
+        request: AnalyzeGameContextPayload,
+      ) => Promise<GameLocalizationBriefPayload>;
       translateEntriesWithAI: (request: TranslateBatchPayload) => Promise<TranslateBatchResult>;
     };
   }

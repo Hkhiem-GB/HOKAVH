@@ -142,7 +142,9 @@ export function getOverlayDllStatus(): OverlayDllStatus {
     join(appPath, 'resources', 'overlay', 'hokavh_overlay.dll'),
     join(process.cwd(), '..', '..', 'resources', 'overlay', 'hokavh_overlay.dll'),
     join(process.cwd(), 'resources', 'overlay', 'hokavh_overlay.dll'),
-    join(process.resourcesPath, 'overlay', 'hokavh_overlay.dll'),
+    ...(process.resourcesPath
+      ? [join(process.resourcesPath, 'overlay', 'hokavh_overlay.dll')]
+      : []),
   ];
 
   for (const candidate of candidates) {
@@ -2222,48 +2224,72 @@ export async function buildLocalizationPackage(
         }
       } else {
         const proxyName = input.overlayProxyName === 'dxgi.dll' ? 'dxgi.dll' : 'version.dll';
-        const unrealContentBase =
-          input.engine === 'Unreal Engine'
-            ? await findUnrealContentBaseDir(input.gamePath)
-            : input.gamePath;
-        const unrealWin64Dir = join(unrealContentBase, 'Binaries', 'Win64');
-        const relUnrealWin64 = relative(input.gamePath, unrealWin64Dir).replace(/\\/g, '/');
-        const relPrefix =
-          input.engine === 'Unreal Engine' && existsSync(unrealWin64Dir)
-            ? `${relUnrealWin64}/`
-            : '';
+        const overlayPrefixes: string[] = [];
+        if (input.engine === 'Unreal Engine') {
+          const unrealContentBase = await findUnrealContentBaseDir(input.gamePath);
+          const binariesRoot = join(unrealContentBase, 'Binaries');
+          const preferredPlatforms = ['Win64', 'WinGDK', 'Win32'];
+          const seenBinaryDirs = new Set<string>();
 
-        const dllRel = `${relPrefix}${proxyName}`;
-        const dllDest = join(payloadDir, dllRel);
-        await mkdir(dirname(dllDest), { recursive: true });
-        await copyFile(dllStatus.dllPath, dllDest);
-        manifestFiles.push({
-          packageRelative: dllRel,
-          gameRelative: dllRel,
-          mode: 'add',
-        });
+          for (const plat of preferredPlatforms) {
+            const candidateDir = join(binariesRoot, plat);
+            if (existsSync(candidateDir)) {
+              const relDir = relative(input.gamePath, candidateDir).replace(/\\/g, '/');
+              if (!seenBinaryDirs.has(relDir.toLowerCase())) {
+                seenBinaryDirs.add(relDir.toLowerCase());
+                overlayPrefixes.push(relDir ? `${relDir}/` : '');
+              }
+            }
+          }
 
-        const configRel = `${relPrefix}hokavh_overlay.json`;
-        const configDest = join(payloadDir, configRel);
-        await writeFile(
-          configDest,
-          JSON.stringify(
-            {
-              creditsText: effectiveCreditText,
-              splashSeconds: input.overlaySplashSeconds ?? 4.5,
-              showCornerWatermark: input.showCreditsBanner !== false,
-              toggleHotkey: 'Shift+V',
-            },
-            null,
-            2,
-          ),
-          'utf8',
+          if (overlayPrefixes.length === 0 && existsSync(binariesRoot)) {
+            const subDirs = await readdir(binariesRoot, { withFileTypes: true }).catch(() => []);
+            for (const sub of subDirs) {
+              if (!sub.isDirectory() || /^crash/i.test(sub.name)) continue;
+              const subPath = join(binariesRoot, sub.name);
+              const subFiles = await readdir(subPath).catch(() => []);
+              if (subFiles.some((f) => f.toLowerCase().endsWith('.exe'))) {
+                const relDir = relative(input.gamePath, subPath).replace(/\\/g, '/');
+                overlayPrefixes.push(relDir ? `${relDir}/` : '');
+              }
+            }
+          }
+        }
+        if (overlayPrefixes.length === 0) {
+          overlayPrefixes.push('');
+        }
+
+        const overlayConfigJson = JSON.stringify(
+          {
+            creditsText: effectiveCreditText,
+            splashSeconds: input.overlaySplashSeconds ?? 4.5,
+            showCornerWatermark: input.showCreditsBanner !== false,
+            toggleHotkey: 'Shift+V',
+          },
+          null,
+          2,
         );
-        manifestFiles.push({
-          packageRelative: configRel,
-          gameRelative: configRel,
-          mode: 'add',
-        });
+
+        for (const relPrefix of overlayPrefixes) {
+          const dllRel = `${relPrefix}${proxyName}`;
+          const dllDest = join(payloadDir, dllRel);
+          await mkdir(dirname(dllDest), { recursive: true });
+          await copyFile(dllStatus.dllPath, dllDest);
+          manifestFiles.push({
+            packageRelative: dllRel,
+            gameRelative: dllRel,
+            mode: 'add',
+          });
+
+          const configRel = `${relPrefix}hokavh_overlay.json`;
+          const configDest = join(payloadDir, configRel);
+          await writeFile(configDest, overlayConfigJson, 'utf8');
+          manifestFiles.push({
+            packageRelative: configRel,
+            gameRelative: configRel,
+            mode: 'add',
+          });
+        }
         overlayIncluded = true;
       }
     }
@@ -2368,6 +2394,11 @@ export async function installLocalizationPackage(params: {
       try {
         const originalContent = await readFile(iniPath, 'utf8');
         const nextContent = mergeUnrealIniConfig(originalContent, [
+          {
+            section: 'Internationalization',
+            key: 'Culture',
+            value: manifest.unrealPostInstall.targetCulture,
+          },
           {
             section: 'Internationalization',
             key: 'Language',

@@ -162,3 +162,84 @@ export function chunkTranslationEntries(
   }
   return chunks;
 }
+
+/**
+ * Chọn tối đa ~65 câu mẫu tiêu biểu trải đều across lời thoại/cốt truyện, hướng dẫn và UI/thiết lập
+ * để AI nắm được thể loại, mạch truyện, cảm xúc và thuật ngữ đặc thù của game trước khi dịch.
+ */
+export function buildSampleEntriesForBrief(
+  entries: TranslationEntry[],
+  limit = 65,
+): Array<{ file: string; context: string; source: string }> {
+  const narrative: TranslationEntry[] = [];
+  const medium: TranslationEntry[] = [];
+  const shortUi: TranslationEntry[] = [];
+  const seenSources = new Set<string>();
+
+  for (const item of entries) {
+    if (item.status === 'skipped') continue;
+    const src = item.source.trim();
+    if (src.length < 3 || src.length > 360 || seenSources.has(src)) continue;
+    seenSources.add(src);
+
+    const words = src.split(/\s+/).filter(Boolean);
+    if (src.length >= 42 || /["“”!?…]/.test(src) || words.length >= 8) {
+      narrative.push(item);
+    } else if (src.length >= 16 || words.length >= 4) {
+      medium.push(item);
+    } else {
+      shortUi.push(item);
+    }
+  }
+
+  const pickEvenly = (list: TranslationEntry[], quota: number): TranslationEntry[] => {
+    if (list.length <= quota) return list;
+    const picked: TranslationEntry[] = [];
+    const step = list.length / quota;
+    for (let i = 0; i < quota; i += 1) {
+      const idx = Math.min(list.length - 1, Math.floor(i * step));
+      picked.push(list[idx]!);
+    }
+    return picked;
+  };
+
+  const selected = [
+    ...pickEvenly(narrative, Math.ceil(limit * 0.55)),
+    ...pickEvenly(medium, Math.ceil(limit * 0.25)),
+    ...pickEvenly(shortUi, Math.ceil(limit * 0.2)),
+  ].slice(0, limit);
+
+  return selected.map((item) => ({
+    file: item.file,
+    context: item.context,
+    source: item.source,
+  }));
+}
+
+/**
+ * Tạo bản đồ ngữ cảnh liền kề (câu trước / câu sau cùng file) để AI giữ mạch cảm xúc & xưng hô.
+ */
+export function buildNeighborContextMap(
+  entries: TranslationEntry[],
+): Map<string, { prevSource?: string; nextSource?: string }> {
+  const map = new Map<string, { prevSource?: string; nextSource?: string }>();
+  for (let i = 0; i < entries.length; i += 1) {
+    const cur = entries[i]!;
+    const prev = i > 0 ? entries[i - 1] : undefined;
+    const next = i + 1 < entries.length ? entries[i + 1] : undefined;
+
+    const prevSource =
+      prev && prev.file === cur.file && prev.status !== 'skipped' && prev.source.trim() !== cur.source.trim()
+        ? prev.source.trim()
+        : undefined;
+    const nextSource =
+      next && next.file === cur.file && next.status !== 'skipped' && next.source.trim() !== cur.source.trim()
+        ? next.source.trim()
+        : undefined;
+
+    if (prevSource || nextSource) {
+      map.set(cur.id, { prevSource, nextSource });
+    }
+  }
+  return map;
+}

@@ -8,7 +8,7 @@ registerHooks({
     if (specifier === 'electron') {
       return {
         shortCircuit: true,
-        url: 'data:text/javascript,export const app = { isPackaged: false, getPath: () => "" }; export default { app };',
+        url: 'data:text/javascript,export const app = { isPackaged: false, getPath: () => "", getAppPath: () => process.cwd() }; export default { app };',
       };
     }
 
