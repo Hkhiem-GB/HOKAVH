@@ -1732,7 +1732,40 @@ async function extractGenericTextFiles(
     }
   };
 
-  for (const filePath of files) {
+  const LOCALE_SEGMENT_RE =
+    /(^|[\\/._-])(en-us|en_us|en-gb|en_gb|english|en|de-de|de_de|german|de|fr-fr|fr_fr|french|fr|es-es|es_es|es-419|es-mx|spanish|es|it-it|it_it|italian|it|ja-jp|ja_jp|japanese|ja|ko-kr|ko_kr|koreana|korean|ko|pl-pl|pl_pl|polish|pl|pt-br|pt_br|pt-pt|pt_pt|portuguese|brazilian|pt|ru-ru|ru_ru|russian|ru|tr-tr|tr_tr|turkish|tr|zh-hans|zh_hans|zh-hant|zh_hant|zh-cn|zh_cn|zh-tw|zh_tw|schinese|tchinese|chinese|zh|vi-vn|vi_vn|vietnamese|vi|uk-ua|ukrainian|uk|cs-cz|czech|cs|nl-nl|dutch|nl|th-th|thai|th|id-id|indonesian|id|bg-bg|bulgarian|bg|ro-ro|romanian|ro|el-gr|greek|el|nb-no|norwegian|nb|no|fi-fi|finnish|fi|sv-se|swedish|sv|da-dk|danish|da|ar-sa|arabic|ar|fa-ir|fa|hu-hu|hungarian|hu)(?=$|[\\/._-])/gi;
+
+  const filterEnglishSiblingPaths = <T>(items: T[], getPath: (item: T) => string): T[] => {
+    const groups = new Map<string, Array<{ item: T; isEn: boolean; isLang: boolean }>>();
+    for (const item of items) {
+      const p = getPath(item).replace(/\\/g, '/');
+      let hasLang = false;
+      let hasEn = false;
+      const key = p.replace(LOCALE_SEGMENT_RE, (_full, sep: string, tok: string) => {
+        hasLang = true;
+        if (/^(?:en|english|en-us|en_us|en-gb|en_gb)$/i.test(tok)) {
+          hasEn = true;
+        }
+        return `${sep}<LOC>`;
+      }).toLowerCase();
+      const list = groups.get(key) ?? [];
+      list.push({ item, isEn: hasEn, isLang: hasLang });
+      groups.set(key, list);
+    }
+
+    const filtered: T[] = [];
+    for (const list of groups.values()) {
+      const hasAnyEn = list.length > 1 && list.some((x) => x.isEn);
+      for (const x of list) {
+        if (hasAnyEn && x.isLang && !x.isEn) continue;
+        filtered.push(x.item);
+      }
+    }
+    return filtered;
+  };
+
+  const filteredFiles = filterEnglishSiblingPaths(files, (fp) => relative(gamePath, fp));
+  for (const filePath of filteredFiles) {
     if (signal?.aborted) break;
     const rel = relative(gamePath, filePath).replace(/\\/g, '/');
     await processLooseTextFile(filePath, rel);
@@ -2189,9 +2222,37 @@ async function extractUnityBinaryAssets(
         candidateAssetFiles.push(join(dataDir, item.name));
       }
     }
+
+    // Quét thêm gói Addressables Localization (.bundle) trong StreamingAssets/aa
+    const aaDir = join(dataDir, 'StreamingAssets', 'aa');
+    if (await isDirectoryPath(aaDir)) {
+      const aaBundles = await collectFiles(aaDir, ['.bundle'], 3);
+      if (aaBundles.length > 0) {
+        hasUnityFsBundle = true;
+        const locGroup = aaBundles.filter((b) => /localization/i.test(basename(b)));
+        const hasEnLocBundle = locGroup.some((b) =>
+          /(?:^|[_-])(?:english|en|en-us|en_us)(?:[_.-]|$)/i.test(basename(b)),
+        );
+        for (const b of aaBundles) {
+          const base = basename(b).toLowerCase();
+          if (
+            hasEnLocBundle &&
+            base.includes('localization-string-tables-') &&
+            !/(?:^|[_-])(?:english|en|en-us|en_us)(?:[_.-]|$)/i.test(base)
+          ) {
+            continue;
+          }
+          bundleFiles.push(b);
+        }
+      }
+    }
   }
 
+  const LANG_TEXTASSET_NAME_RE =
+    /^(?:en|english|en-us|en_us|en-gb|en_gb|fr|french|de|german|es|spanish|es-419|es-es|es-mx|it|italian|ja|japanese|ko|korean|koreana|pl|polish|pt|pt-br|pt-pt|portuguese|brazilian|ru|russian|tr|turkish|zh|zh-cn|zh-tw|zh-hans|zh-hant|schinese|tchinese|vi|vietnamese|uk|ukrainian|cs|czech|nl|dutch|th|thai|id|indonesian|bg|bulgarian|ro|romanian|el|greek|nb|no|norwegian|fi|finnish|sv|swedish|da|danish|ar|arabic|fa|hu|hungarian|qps-cjk|qps-tall)$/i;
+
   const monoScanPaths: Array<{ assetFilePath: string; relAsset: string }> = [];
+  const monoScanBuffers: Array<{ buf: Buffer; relAsset: string; forceMono: boolean }> = [];
   const processSerializedAssetBuffer = (
     buf: Buffer,
     relAsset: string,
@@ -2215,6 +2276,12 @@ async function extractUnityBinaryAssets(
       !basename(relAsset).toLowerCase().startsWith('globalgamemanagers')
     ) {
       monoScanPaths.push({ assetFilePath: diskAssetPath, relAsset });
+    } else if (!diskAssetPath && allowMonoFallback && relAsset.toLowerCase().includes('.bundle::')) {
+      monoScanBuffers.push({
+        buf,
+        relAsset,
+        forceMono: /localization-string-tables-/i.test(relAsset),
+      });
     }
 
     const beforeAsset = entries.length;
@@ -2222,9 +2289,26 @@ async function extractUnityBinaryAssets(
       let foundStructuredLocalization = false;
       const poAssets: typeof parsedAsset.textAssets = [];
       const textAssetNamesLower = new Set(parsedAsset.textAssets.map((t) => t.name.toLowerCase()));
+      const langAssets = parsedAsset.textAssets.filter((t) => LANG_TEXTASSET_NAME_RE.test(t.name.trim()));
+      const hasEnglishLangAsset =
+        langAssets.length >= 2 &&
+        langAssets.some((t) => /^(?:en|english|en-us|en_us|en-gb|en_gb)$/i.test(t.name.trim()));
+
+      const nameCounts = new Map<string, number>();
+      for (const t of parsedAsset.textAssets) {
+        const key = t.name || t.pathId;
+        nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+      }
 
       for (const ta of parsedAsset.textAssets) {
         const nameLower = ta.name.toLowerCase();
+        if (
+          hasEnglishLangAsset &&
+          LANG_TEXTASSET_NAME_RE.test(ta.name.trim()) &&
+          !/^(?:en|english|en-us|en_us|en-gb|en_gb)$/i.test(ta.name.trim())
+        ) {
+          continue;
+        }
         if (
           !ta.scriptText.trim() ||
           nameLower.includes('linebreaking') ||
@@ -2258,7 +2342,10 @@ async function extractUnityBinaryAssets(
           continue;
         }
 
-        const fileLabel = `${relAsset}::${ta.name || ta.pathId}`;
+        const rawTaKey = ta.name || ta.pathId;
+        const uniqueTaKey =
+          (nameCounts.get(rawTaKey) ?? 0) > 1 ? `${rawTaKey}#${ta.pathId}` : rawTaKey;
+        const fileLabel = `${relAsset}::${uniqueTaKey}`;
         const trimmed = ta.scriptText.trim();
 
         if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
@@ -2279,7 +2366,18 @@ async function extractUnityBinaryAssets(
             // Luôn bỏ qua bước đọc văn bản thuần nếu tệp đã là JSON hợp lệ (ví dụ file animation/số liệu)
             continue;
           } catch {
-            // Không phải JSON hợp lệ -> thử CSV hoặc văn bản thuần bên dưới
+            // Không phải JSON hợp lệ -> thử CSV/TSV hoặc văn bản thuần bên dưới
+          }
+        }
+
+        const beforeTsv = entries.length;
+        if (
+          ta.scriptText.includes('\t') &&
+          extractDelimitedTable(ta.scriptText, '\t', 'TSV', fileLabel, skipEmptyOrNumeric, entries)
+        ) {
+          if (entries.length > beforeTsv) {
+            foundStructuredLocalization = true;
+            continue;
           }
         }
 
@@ -2465,15 +2563,16 @@ async function extractUnityBinaryAssets(
     }
   }
 
-  if (allowMonoFallback && entries.length === 0 && monoScanPaths.length > 0 && !signal?.aborted) {
+  if (allowMonoFallback && (entries.length === 0 || monoScanBuffers.some((b) => b.forceMono)) && !signal?.aborted) {
     const scriptNames = await loadUnityMonoScriptNames(unityBasePath);
-    for (const item of monoScanPaths) {
+
+    for (const item of monoScanBuffers) {
       if (signal?.aborted) break;
+      if (!item.forceMono && entries.length > 0) continue;
       try {
-        const buf = await readFile(item.assetFilePath);
-        const parsed = parseUnityAssetsFile(buf);
+        const parsed = parseUnityAssetsFile(item.buf);
         if (!parsed) continue;
-        const monoStrings = scanUnityMonoBehaviourStrings(buf, parsed, scriptNames);
+        const monoStrings = scanUnityMonoBehaviourStrings(item.buf, parsed, scriptNames);
         if (monoStrings.length === 0) continue;
         for (const m of monoStrings) {
           entries.push({
@@ -2488,19 +2587,51 @@ async function extractUnityBinaryAssets(
         }
         fileReports.push({
           file: `${item.relAsset}::mono`,
-          format: 'Unity MonoBehaviour UI',
+          format: 'UnityFS Addressables StringTable',
           status: 'ok',
           extractedCount: monoStrings.length,
         });
-      } catch (err) {
-        fileReports.push({
-          file: `${item.relAsset}::mono`,
-          format: 'Unity MonoBehaviour UI',
-          status: 'error',
-          extractedCount: 0,
-          message: err instanceof Error ? err.message : String(err),
-        });
+      } catch {
         continue;
+      }
+    }
+
+    if (entries.length === 0 && monoScanPaths.length > 0) {
+      for (const item of monoScanPaths) {
+        if (signal?.aborted) break;
+        try {
+          const buf = await readFile(item.assetFilePath);
+          const parsed = parseUnityAssetsFile(buf);
+          if (!parsed) continue;
+          const monoStrings = scanUnityMonoBehaviourStrings(buf, parsed, scriptNames);
+          if (monoStrings.length === 0) continue;
+          for (const m of monoStrings) {
+            entries.push({
+              id: randomUUID(),
+              file: `${item.relAsset}::mono`,
+              context: `${m.scriptName || 'UI'} @ MB[${m.pathId},${m.relOffset},${m.oldLen}]`,
+              source: m.text,
+            });
+          }
+          if (!scannedFiles.includes(item.relAsset)) {
+            scannedFiles.push(item.relAsset);
+          }
+          fileReports.push({
+            file: `${item.relAsset}::mono`,
+            format: 'Unity MonoBehaviour UI',
+            status: 'ok',
+            extractedCount: monoStrings.length,
+          });
+        } catch (err) {
+          fileReports.push({
+            file: `${item.relAsset}::mono`,
+            format: 'Unity MonoBehaviour UI',
+            status: 'error',
+            extractedCount: 0,
+            message: err instanceof Error ? err.message : String(err),
+          });
+          continue;
+        }
       }
     }
   }

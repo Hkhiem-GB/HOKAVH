@@ -251,43 +251,69 @@ export function selectConstructC2ArrayTargetLang(c2Data: unknown[][][]): {
 }
 
 /**
- * Tìm các tệp `GameUserSettings.ini` của Unreal Engine dưới `%LOCALAPPDATA%` để đặt sẵn ngôn ngữ khởi động.
+ * Tìm các tệp `GameUserSettings.ini` (và `Engine.ini` nếu có khóa `[Internationalization]`) của Unreal Engine
+ * dưới `%LOCALAPPDATA%` hoặc thư mục `Saved/` cục bộ để đặt sẵn ngôn ngữ khởi động.
  */
 export function findUnrealSavedUserSettingsPaths(
   projectNames: string[],
   localAppDataDir = process.env.LOCALAPPDATA,
+  gamePath?: string,
 ): string[] {
-  if (!localAppDataDir) return [];
   const results: string[] = [];
   const seen = new Set<string>();
-
-  for (const proj of projectNames) {
-    const trimmed = proj.trim();
-    if (!trimmed) continue;
-    for (const variant of ['Windows', 'WindowsNoEditor', 'WinGDK', 'WindowsClient']) {
-      const candidate = join(localAppDataDir, trimmed, 'Saved', 'Config', variant, 'GameUserSettings.ini');
-      const key = candidate.toLowerCase();
-      if (!seen.has(key) && existsSync(candidate)) {
-        seen.add(key);
-        results.push(candidate);
-      }
+  const addIfExists = (candidate: string) => {
+    const key = candidate.toLowerCase();
+    if (!seen.has(key) && existsSync(candidate)) {
+      seen.add(key);
+      results.push(candidate);
     }
-    // Hỗ trợ trường hợp Game/<ProjectName> có Config nhưng tên thư mục LocalAppData chỉ khác viết hoa hoặc nền tảng WinGDK/Win*
+  };
+
+  const scanSavedConfigRoot = (savedConfigDir: string) => {
+    if (!existsSync(savedConfigDir)) return;
+    for (const variant of ['Windows', 'WindowsNoEditor', 'WinGDK', 'WindowsClient']) {
+      addIfExists(join(savedConfigDir, variant, 'GameUserSettings.ini'));
+    }
     try {
-      const projDir = join(localAppDataDir, trimmed, 'Saved', 'Config');
-      if (existsSync(projDir)) {
-        for (const sub of readdirSync(projDir, { withFileTypes: true })) {
-          if (!sub.isDirectory() || !/^(?:Windows|WinGDK)/i.test(sub.name)) continue;
-          const candidate = join(projDir, sub.name, 'GameUserSettings.ini');
-          const key = candidate.toLowerCase();
-          if (!seen.has(key) && existsSync(candidate)) {
-            seen.add(key);
-            results.push(candidate);
+      for (const sub of readdirSync(savedConfigDir, { withFileTypes: true })) {
+        if (!sub.isDirectory() || !/^(?:Windows|WinGDK)/i.test(sub.name)) continue;
+        addIfExists(join(savedConfigDir, sub.name, 'GameUserSettings.ini'));
+        addIfExists(join(savedConfigDir, sub.name, 'Engine.ini'));
+      }
+    } catch {
+      // Bỏ qua lỗi đọc thư mục cấu hình cục bộ
+    }
+  };
+
+  const cleanNames = Array.from(
+    new Set(projectNames.map((p) => p.trim()).filter(Boolean)),
+  );
+  const cleanLowerSet = new Set(cleanNames.map((n) => n.toLowerCase()));
+
+  if (localAppDataDir) {
+    for (const trimmed of cleanNames) {
+      scanSavedConfigRoot(join(localAppDataDir, trimmed, 'Saved', 'Config'));
+    }
+    // Khớp không phân biệt hoa-thường trong %LOCALAPPDATA%
+    try {
+      if (existsSync(localAppDataDir)) {
+        for (const entry of readdirSync(localAppDataDir, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          if (cleanLowerSet.has(entry.name.toLowerCase())) {
+            scanSavedConfigRoot(join(localAppDataDir, entry.name, 'Saved', 'Config'));
           }
         }
       }
     } catch {
-      // Bỏ qua lỗi đọc thư mục cấu hình cục bộ
+      // Bỏ qua
+    }
+  }
+
+  // Hỗ trợ game portable lưu Saved/Config ngay trong thư mục game
+  if (gamePath && existsSync(gamePath)) {
+    scanSavedConfigRoot(join(gamePath, 'Saved', 'Config'));
+    for (const trimmed of cleanNames) {
+      scanSavedConfigRoot(join(gamePath, trimmed, 'Saved', 'Config'));
     }
   }
 

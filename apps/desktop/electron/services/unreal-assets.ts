@@ -1241,6 +1241,7 @@ function writeUtf8StringNoNull(text: string): Buffer {
 
 function serializePakDirectoryIndex(
   dirGroups: Map<string, Array<{ fileName: string; encodedOffset: number }>>,
+  includeFileNull = false,
 ): Buffer {
   const parts: Buffer[] = [];
   const dirCountBuf = Buffer.alloc(4);
@@ -1248,13 +1249,13 @@ function serializePakDirectoryIndex(
   parts.push(dirCountBuf);
 
   for (const [dirName, items] of dirGroups.entries()) {
-    // DirName kết thúc bằng '\0', còn FileName bên trong FDI/PHI của UE5 không mang '\0' cuối
+    // DirName luôn kết thúc bằng '\0'; FileName kết thúc bằng '\0' ở Pak <= v11 và không có '\0' ở Pak v12+
     parts.push(writeUtf8FString(dirName));
     const fcBuf = Buffer.alloc(4);
     fcBuf.writeInt32LE(items.length, 0);
     parts.push(fcBuf);
     for (const item of items) {
-      parts.push(writeUtf8StringNoNull(item.fileName));
+      parts.push(includeFileNull ? writeUtf8FString(item.fileName) : writeUtf8StringNoNull(item.fileName));
       const eoBuf = Buffer.alloc(4);
       eoBuf.writeInt32LE(item.encodedOffset, 0);
       parts.push(eoBuf);
@@ -1291,7 +1292,7 @@ export function buildUncompressedUnrealPakBuffer(
   }
 
   if (!useV11) {
-    // UE4 (v8): 189-byte FPakInfo (không có byte bFrozen như v9)
+    const legacyVer = requestedVer > 0 && requestedVer <= 7 ? 7 : 8;
     const indexParts: Buffer[] = [];
     indexParts.push(writeUtf8FString('../../../'));
     const numEntriesBuf = Buffer.alloc(4);
@@ -1307,6 +1308,18 @@ export function buildUncompressedUnrealPakBuffer(
     const indexOffset = cursor;
     const indexSize = indexBuf.length;
     const indexHash = createHash('sha1').update(indexBuf).digest();
+
+    if (legacyVer <= 7) {
+      // FPakInfo v4..v7: bEncryptedIndex(1) + Magic(4) + Version(4) + IndexOffset(8) + IndexSize(8) + IndexHash(20) = 45 bytes
+      const footer = Buffer.alloc(45, 0);
+      footer.writeUInt8(0, 0);
+      footer.writeUInt32LE(PAK_MAGIC, 1);
+      footer.writeInt32LE(legacyVer, 5);
+      footer.writeBigInt64LE(BigInt(indexOffset), 9);
+      footer.writeBigInt64LE(BigInt(indexSize), 17);
+      indexHash.copy(footer, 25, 0, 20);
+      return Buffer.concat([...payloadParts, indexBuf, footer]);
+    }
 
     // FPakInfo v8 chuẩn: Guid(16) + bEncryptedIndex(1) + Magic(4) + Version(4) + IndexOffset(8) + IndexSize(8) + IndexHash(20) + CompressionMethods(128) = 189 bytes
     const footer = Buffer.alloc(189, 0);
@@ -1361,7 +1374,7 @@ export function buildUncompressedUnrealPakBuffer(
   }
 
   const encodedBuf = Buffer.concat(encodedParts);
-  const fullDirBuf = serializePakDirectoryIndex(dirGroups);
+  const fullDirBuf = serializePakDirectoryIndex(dirGroups, resolvedV11Version < 12);
 
   const phiMapParts: Buffer[] = [];
   const phiCountBuf = Buffer.alloc(4);

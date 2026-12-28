@@ -61,7 +61,7 @@ function readPakFooterAndFdiCheck(buf: Buffer, expectedVersion: number): void {
   assert.equal(idxSz - p, 4, 'UE5 IndexHeader must end with 4-byte NonEncodedFilesCount');
   assert.equal(idxBuf.readInt32LE(p), 0, 'NonEncodedFilesCount must be 0');
 
-  // Inspect FullDirectoryIndex: FileName must NOT include trailing null byte
+  // Inspect FullDirectoryIndex: Pak <= v11 requires trailing '\0' on FileName; Pak v12+ omits trailing '\0'
   const fdiBuf = buf.subarray(fdiOff, fdiOff + fdiSz);
   let q = 0;
   const dirCount = fdiBuf.readInt32LE(q);
@@ -81,11 +81,19 @@ function readPakFooterAndFdiCheck(buf: Buffer, expectedVersion: number): void {
       q += 4;
       const fnBytes = fdiBuf.subarray(q, q + fl);
       q += fl + 4; // + encodedOffset
-      assert.notEqual(
-        fnBytes[fnBytes.length - 1],
-        0,
-        `FileName ${JSON.stringify(fnBytes.toString('utf8'))} inside FDI must not end with \\0`,
-      );
+      if (expectedVersion >= 12) {
+        assert.notEqual(
+          fnBytes[fnBytes.length - 1],
+          0,
+          `FileName ${JSON.stringify(fnBytes.toString('utf8'))} inside Pak v12 FDI must not end with \\0`,
+        );
+      } else {
+        assert.equal(
+          fnBytes[fnBytes.length - 1],
+          0,
+          `FileName ${JSON.stringify(fnBytes.toString('utf8'))} inside Pak v11 FDI must end with \\0`,
+        );
+      }
     }
   }
   assert.ok(dirNames.includes('/'), 'FDI must include root directory entry');
@@ -139,13 +147,15 @@ test('buildUncompressedUnrealPakBuffer produces valid UE5 v11/v12 and UE4 v8 pak
       assert.equal(parsed.entries.find((e) => e.key === 'Settings')?.text, 'Cài đặt');
     }
 
-    const pakV8 = buildUncompressedUnrealPakBuffer(files, { pakVersion: 8 });
-    const v8Path = join(dir, 'patch_v8_P.pak');
-    writeFileSync(v8Path, pakV8);
-    const v8Scan = await readUnrealPakIndex(v8Path);
-    assert.equal(v8Scan.error, undefined);
-    assert.equal(v8Scan.version, 8);
-    assert.equal(v8Scan.entries.length, 3);
+    for (const legacyVer of [8, 7]) {
+      const pakLegacy = buildUncompressedUnrealPakBuffer(files, { pakVersion: legacyVer });
+      const legacyPath = join(dir, `patch_v${legacyVer}_P.pak`);
+      writeFileSync(legacyPath, pakLegacy);
+      const legacyScan = await readUnrealPakIndex(legacyPath);
+      assert.equal(legacyScan.error, undefined);
+      assert.equal(legacyScan.version, legacyVer);
+      assert.equal(legacyScan.entries.length, 3);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
