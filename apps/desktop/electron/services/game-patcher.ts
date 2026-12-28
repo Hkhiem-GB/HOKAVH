@@ -13,7 +13,7 @@ import {
   readGodotPckIndex,
 } from './archive-parsers';
 import { backupExactFiles, createGameBackup } from './game-backup';
-import { parseCsvRows, parseDelimitedRows } from './game-extraction';
+import { parseDelimitedRows } from './game-extraction';
 import {
   inferFontStyleHint,
   inspectFontBuffer,
@@ -221,10 +221,11 @@ function serializeDelimitedRows(rows: string[][], delimiter = ','): string {
     .map((row) =>
       row
         .map((cell) => {
-          if (delimiter === ',' && /[",\r\n]/.test(cell)) {
-            return `"${cell.replace(/"/g, '""')}"`;
-          }
-          if (delimiter === '\t' && /[\t\r\n]/.test(cell)) {
+          if (
+            (delimiter === ',' && /[",\r\n]/.test(cell)) ||
+            (delimiter === '\t' && /[\t"\r\n]/.test(cell)) ||
+            ((delimiter === ';' || delimiter === '|') && (cell.includes(delimiter) || /[",\r\n]/.test(cell)))
+          ) {
             return `"${cell.replace(/"/g, '""')}"`;
           }
           return cell;
@@ -234,29 +235,65 @@ function serializeDelimitedRows(rows: string[][], delimiter = ','): string {
     .join('\r\n');
 }
 
-function serializeCsvRows(rows: string[][]): string {
-  return serializeDelimitedRows(rows, ',');
+function escapeXmlText(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function escapeXmlAttr(value: string): string {
+  return escapeXmlText(value).replace(/"/g, '&quot;');
+}
+
+function escapeQuotedValue(value: string): string {
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\t/g, '\\t');
 }
 
 function patchPlainParagraphs(
   rawText: string,
   entries: PackEntryInput[],
 ): { text: string; updated: boolean } {
-  const parts = rawText.split(/(\r?\n\r?\n+)/);
-  const byIdx = new Map<number, string>();
+  const byLineIdx = new Map<number, string>();
+  const byParaIdx = new Map<number, string>();
   for (const item of entries) {
-    const match = item.context.match(/^TXT\[(\d+)\]$/);
-    if (match?.[1]) {
-      byIdx.set(Number.parseInt(match[1], 10), item.target);
+    const lineMatch = item.context.match(/^(?:LINE|Custom)\[(\d+)\]$/);
+    if (lineMatch?.[1]) {
+      byLineIdx.set(Number.parseInt(lineMatch[1], 10), item.target);
+    }
+    const paraMatch = item.context.match(/^TXT\[(\d+)\]$/);
+    if (paraMatch?.[1]) {
+      byParaIdx.set(Number.parseInt(paraMatch[1], 10), item.target);
     }
   }
-  if (byIdx.size === 0) return { text: rawText, updated: false };
 
+  if (byLineIdx.size > 0) {
+    const lines = rawText.split(/\r?\n/);
+    let updated = false;
+    const nextLines = lines.map((line, idx) => {
+      const rep = byLineIdx.get(idx);
+      if (rep !== undefined && rep.trim()) {
+        updated = true;
+        return rep;
+      }
+      return line;
+    });
+    return { text: nextLines.join('\r\n'), updated };
+  }
+
+  if (byParaIdx.size === 0) return { text: rawText, updated: false };
+
+  const parts = rawText.split(/(\r?\n\r?\n+)/);
   let updated = false;
   let paraIdx = 0;
   const outParts = parts.map((segment, i) => {
     if (i % 2 === 1) return segment; // giữ nguyên dòng trống phân cách
-    const replacement = byIdx.get(paraIdx);
+    const replacement = byParaIdx.get(paraIdx);
     paraIdx += 1;
     if (replacement !== undefined && replacement.trim()) {
       updated = true;
@@ -265,6 +302,194 @@ function patchPlainParagraphs(
     return segment;
   });
   return { text: outParts.join(''), updated };
+}
+
+function patchXmlTextContent(rawXml: string, entries: PackEntryInput[]): { text: string; updated: boolean } {
+  const byIdx = new Map<number, string>();
+  const byCdataIdx = new Map<number, string>();
+  const byAttrIdx = new Map<number, string>();
+  const byXliffIdx = new Map<number, string>();
+  const byResxKey = new Map<string, string>();
+
+  for (const item of entries) {
+    const mXml = item.context.match(/^XML\[(\d+)\]$/);
+    if (mXml?.[1]) byIdx.set(Number.parseInt(mXml[1], 10), item.target);
+    const mCdata = item.context.match(/^XML_CDATA\[(\d+)\]$/);
+    if (mCdata?.[1]) byCdataIdx.set(Number.parseInt(mCdata[1], 10), item.target);
+    const mAttr = item.context.match(/^XML_ATTR\[(\d+)\]$/);
+    if (mAttr?.[1]) byAttrIdx.set(Number.parseInt(mAttr[1], 10), item.target);
+    const mXliff = item.context.match(/^XLIFF\[(\d+)\]$/);
+    if (mXliff?.[1]) byXliffIdx.set(Number.parseInt(mXliff[1], 10), item.target);
+    const mResx = item.context.match(/^RESX\[(.*)\]$/);
+    if (mResx?.[1]) byResxKey.set(mResx[1], item.target);
+  }
+
+  let out = rawXml;
+  let updated = false;
+
+  if (byXliffIdx.size > 0) {
+    let idx = 0;
+    out = out.replace(/(<source\b[^>]*>)([\s\S]*?)(<\/source>)/gi, (full, openTag: string, _body: string, closeTag: string) => {
+      const tr = byXliffIdx.get(idx);
+      idx += 1;
+      if (tr !== undefined && tr.trim()) {
+        updated = true;
+        return `${openTag}${escapeXmlText(tr)}${closeTag}`;
+      }
+      return full;
+    });
+  }
+
+  if (byResxKey.size > 0) {
+    out = out.replace(
+      /(<data\s+[^>]*name="([^"]+)"[^>]*>[\s\S]*?<value>)([\s\S]*?)(<\/value>[\s\S]*?<\/data>)/gi,
+      (full, prefix: string, key: string, _val: string, suffix: string) => {
+        const tr = byResxKey.get(key);
+        if (tr !== undefined && tr.trim()) {
+          updated = true;
+          return `${prefix}${escapeXmlText(tr)}${suffix}`;
+        }
+        return full;
+      },
+    );
+  }
+
+  if (byCdataIdx.size > 0) {
+    let idx = 0;
+    out = out.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, (full) => {
+      const tr = byCdataIdx.get(idx);
+      idx += 1;
+      if (tr !== undefined && tr.trim()) {
+        updated = true;
+        return `<![CDATA[${tr}]]>`;
+      }
+      return full;
+    });
+  }
+
+  if (byIdx.size > 0) {
+    let idx = 0;
+    out = out.replace(/>([^<>]+)</g, (full, inner: string) => {
+      const raw = inner.trim();
+      if (!raw || raw.startsWith('![')) {
+        idx += 1;
+        return full;
+      }
+      const tr = byIdx.get(idx);
+      idx += 1;
+      if (tr !== undefined && tr.trim()) {
+        updated = true;
+        return `>${escapeXmlText(tr)}<`;
+      }
+      return full;
+    });
+  }
+
+  if (byAttrIdx.size > 0) {
+    let idx = 0;
+    out = out.replace(
+      /\b(text|title|label|description|caption|message|hint|tooltip|dialogue|value)="([^"\r\n]{2,1000})"/gi,
+      (full, attrName: string) => {
+        const tr = byAttrIdx.get(idx);
+        idx += 1;
+        if (tr !== undefined && tr.trim()) {
+          updated = true;
+          return `${attrName}="${escapeXmlAttr(tr)}"`;
+        }
+        return full;
+      },
+    );
+  }
+
+  return { text: out, updated };
+}
+
+function patchYamlTextContent(rawYaml: string, entries: PackEntryInput[]): { text: string; updated: boolean } {
+  const byLine = new Map<number, string>();
+  const byListLine = new Map<number, string>();
+  for (const item of entries) {
+    const m = item.context.match(/^YAML\[(\d+)\]$/);
+    if (m?.[1]) byLine.set(Number.parseInt(m[1], 10), item.target);
+    const ml = item.context.match(/^YAML_LIST\[(\d+)\]$/);
+    if (ml?.[1]) byListLine.set(Number.parseInt(ml[1], 10), item.target);
+  }
+  if (byLine.size === 0 && byListLine.size === 0) return { text: rawYaml, updated: false };
+
+  const lines = rawYaml.split(/\r?\n/);
+  let updated = false;
+  const nextLines = lines.map((line, idx) => {
+    const trKv = byLine.get(idx);
+    if (trKv !== undefined && trKv.trim()) {
+      const m = line.match(/^(\s*(?:[A-Za-z0-9_.-]+|"[^"]+"|'[^']+')\s*:\s*)(.*)$/);
+      if (m) {
+        updated = true;
+        return `${m[1]}"${escapeQuotedValue(trKv)}"`;
+      }
+    }
+    const trList = byListLine.get(idx);
+    if (trList !== undefined && trList.trim()) {
+      const m = line.match(/^(\s*-\s+)(.+)$/);
+      if (m) {
+        updated = true;
+        return `${m[1]}"${escapeQuotedValue(trList)}"`;
+      }
+    }
+    return line;
+  });
+  return { text: nextLines.join('\r\n'), updated };
+}
+
+function patchKeyValueOrStringsContent(
+  rawText: string,
+  entries: PackEntryInput[],
+): { text: string; updated: boolean } {
+  const kvByLine = new Map<number, string>();
+  const stringsByLine = new Map<number, string>();
+  const vdfByLine = new Map<number, string>();
+  for (const item of entries) {
+    const mkv = item.context.match(/^KV\[(\d+)\]$/);
+    if (mkv?.[1]) kvByLine.set(Number.parseInt(mkv[1], 10), item.target);
+    const mstr = item.context.match(/^STRINGS\[(\d+)\]$/);
+    if (mstr?.[1]) stringsByLine.set(Number.parseInt(mstr[1], 10), item.target);
+    const mvdf = item.context.match(/^VDF\[(\d+)\]$/);
+    if (mvdf?.[1]) vdfByLine.set(Number.parseInt(mvdf[1], 10), item.target);
+  }
+  if (kvByLine.size === 0 && stringsByLine.size === 0 && vdfByLine.size === 0) {
+    return { text: rawText, updated: false };
+  }
+
+  const lines = rawText.split(/\r?\n/);
+  let updated = false;
+  for (const [idx, tr] of kvByLine.entries()) {
+    const line = lines[idx];
+    if (!line || !tr.trim()) continue;
+    const eqIdx = line.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const prefix = line.slice(0, eqIdx + 1);
+    const rhs = line.slice(eqIdx + 1).trim();
+    const isQuoted = (rhs.startsWith('"') && rhs.endsWith('"')) || (rhs.startsWith("'") && rhs.endsWith("'"));
+    lines[idx] = `${prefix} ${isQuoted ? `"${escapeQuotedValue(tr)}"` : tr}`;
+    updated = true;
+  }
+  for (const [idx, tr] of stringsByLine.entries()) {
+    const line = lines[idx];
+    if (!line || !tr.trim()) continue;
+    const m = line.match(/^(\s*"(?:\\.|[^"\\])+"\s*=\s*)"((?:\\.|[^"\\])*)"(\s*;?.*)$/);
+    if (m) {
+      lines[idx] = `${m[1]}"${escapeQuotedValue(tr)}"${m[3]}`;
+      updated = true;
+    }
+  }
+  for (const [idx, tr] of vdfByLine.entries()) {
+    const line = lines[idx];
+    if (!line || !tr.trim()) continue;
+    const m = line.match(/^(\s*"(?:\\.|[^"\\])+"\s+)"((?:\\.|[^"\\])+)"(.*)$/);
+    if (m) {
+      lines[idx] = `${m[1]}"${escapeQuotedValue(tr)}"${m[3]}`;
+      updated = true;
+    }
+  }
+  return { text: lines.join('\r\n'), updated };
 }
 
 function patchPoContent(content: string, transBySource: Map<string, string>): { text: string; updated: boolean } {
@@ -528,8 +753,8 @@ async function copyDirFiles(srcDir: string, destDir: string): Promise<void> {
 function patchDelimitedTableText(
   rawText: string,
   items: PackEntryInput[],
-  delimiter: ',' | '\t',
-  prefix: 'CSV' | 'TSV',
+  delimiter: ',' | '\t' | ';' | '|',
+  prefix: 'CSV' | 'TSV' | 'SSV' | 'PSV',
 ): { text: string; updated: boolean } {
   const hasBom = rawText.startsWith('\uFEFF');
   const rows = parseDelimitedRows(hasBom ? rawText.slice(1) : rawText, delimiter);
@@ -653,6 +878,22 @@ function patchUnitySerializedFileBuffer(
       const patchedTsv = patchDelimitedTableText(ta.scriptText, itemEntries, '\t', 'TSV');
       if (patchedTsv.updated) {
         replacements.set(ta.pathId, patchedTsv.text);
+        continue;
+      }
+    }
+
+    if (ta.scriptText.includes(';') && itemEntries.some((i) => /^SSV\[/.test(i.context))) {
+      const patchedSsv = patchDelimitedTableText(ta.scriptText, itemEntries, ';', 'SSV');
+      if (patchedSsv.updated) {
+        replacements.set(ta.pathId, patchedSsv.text);
+        continue;
+      }
+    }
+
+    if (itemEntries.some((i) => /^XML(?:_CDATA|_ATTR)?\[/.test(i.context))) {
+      const patchedXml = patchXmlTextContent(ta.scriptText, itemEntries);
+      if (patchedXml.updated) {
+        replacements.set(ta.pathId, patchedXml.text);
         continue;
       }
     }
@@ -2263,7 +2504,7 @@ export async function buildLocalizationPackage(
       const lower = relFile.toLowerCase();
       if (!existsSync(srcPath)) continue;
 
-      if (lower.endsWith('.json')) {
+      if (lower.endsWith('.json') || lower.endsWith('.arb')) {
         try {
           const parsed = JSON.parse(await readFile(srcPath, 'utf8')) as unknown;
           const updatedAny = patchJsonWithLanguagePolicy(parsed, fileEntries, {
@@ -2287,26 +2528,17 @@ export async function buildLocalizationPackage(
       } else if (lower.endsWith('.csv')) {
         try {
           const rawCsv = await readFile(srcPath, 'utf8');
-          const hasBom = rawCsv.startsWith('\uFEFF');
-          const rows = parseCsvRows(hasBom ? rawCsv.slice(1) : rawCsv);
-          let updatedAny = false;
-
-          for (const item of fileEntries) {
-            const match = item.context.match(/^CSV\[(\d+),(\d+)\]$/);
-            if (!match?.[1] || !match[2]) continue;
-            const r = Number.parseInt(match[1], 10);
-            const c = Number.parseInt(match[2], 10);
-            if (rows[r] && c < rows[r].length) {
-              rows[r][c] = item.target;
-              updatedAny = true;
-            }
-          }
-
-          if (updatedAny) {
+          const prefix: 'CSV' | 'SSV' | 'PSV' = fileEntries.some((e) => /^SSV\[/.test(e.context))
+            ? 'SSV'
+            : fileEntries.some((e) => /^PSV\[/.test(e.context))
+              ? 'PSV'
+              : 'CSV';
+          const delimiter: ',' | ';' | '|' = prefix === 'SSV' ? ';' : prefix === 'PSV' ? '|' : ',';
+          const patchedCsv = patchDelimitedTableText(rawCsv, fileEntries, delimiter, prefix);
+          if (patchedCsv.updated) {
             const destCsv = join(payloadDir, relFile);
             await mkdir(dirname(destCsv), { recursive: true });
-            const outCsv = (hasBom ? '\uFEFF' : '') + serializeCsvRows(rows);
-            await writeFile(destCsv, outCsv, 'utf8');
+            await writeFile(destCsv, patchedCsv.text, 'utf8');
             manifestFiles.push({
               packageRelative: relFile,
               gameRelative: relFile,
@@ -2320,26 +2552,11 @@ export async function buildLocalizationPackage(
       } else if (lower.endsWith('.tsv')) {
         try {
           const rawTsv = await readFile(srcPath, 'utf8');
-          const hasBom = rawTsv.startsWith('\uFEFF');
-          const rows = parseDelimitedRows(hasBom ? rawTsv.slice(1) : rawTsv, '\t');
-          let updatedAny = false;
-
-          for (const item of fileEntries) {
-            const match = item.context.match(/^TSV\[(\d+),(\d+)\]$/);
-            if (!match?.[1] || !match[2]) continue;
-            const r = Number.parseInt(match[1], 10);
-            const c = Number.parseInt(match[2], 10);
-            if (rows[r] && c < rows[r].length) {
-              rows[r][c] = item.target;
-              updatedAny = true;
-            }
-          }
-
-          if (updatedAny) {
+          const patchedTsv = patchDelimitedTableText(rawTsv, fileEntries, '\t', 'TSV');
+          if (patchedTsv.updated) {
             const destTsv = join(payloadDir, relFile);
             await mkdir(dirname(destTsv), { recursive: true });
-            const outTsv = (hasBom ? '\uFEFF' : '') + serializeDelimitedRows(rows, '\t');
-            await writeFile(destTsv, outTsv, 'utf8');
+            await writeFile(destTsv, patchedTsv.text, 'utf8');
             manifestFiles.push({
               packageRelative: relFile,
               gameRelative: relFile,
@@ -2350,29 +2567,21 @@ export async function buildLocalizationPackage(
         } catch {
           // Fall through
         }
-      } else if (lower.endsWith('.ini') || lower.endsWith('.cfg')) {
+      } else if (
+        lower.endsWith('.ini') ||
+        lower.endsWith('.cfg') ||
+        lower.endsWith('.properties') ||
+        lower.endsWith('.toml') ||
+        lower.endsWith('.strings') ||
+        lower.endsWith('.vdf')
+      ) {
         try {
-          const rawIni = await readFile(srcPath, 'utf8');
-          const lines = rawIni.split(/\r?\n/);
-          let updatedAny = false;
-          for (const item of fileEntries) {
-            const match = item.context.match(/^KV\[(\d+)\]$/);
-            if (!match?.[1]) continue;
-            const idx = Number.parseInt(match[1], 10);
-            const line = lines[idx];
-            if (!line) continue;
-            const eqIdx = line.indexOf('=');
-            if (eqIdx <= 0) continue;
-            const prefix = line.slice(0, eqIdx + 1);
-            const rhs = line.slice(eqIdx + 1).trim();
-            const isQuoted = rhs.startsWith('"') && rhs.endsWith('"');
-            lines[idx] = `${prefix} ${isQuoted ? `"${item.target}"` : item.target}`;
-            updatedAny = true;
-          }
-          if (updatedAny) {
-            const destIni = join(payloadDir, relFile);
-            await mkdir(dirname(destIni), { recursive: true });
-            await writeFile(destIni, lines.join('\r\n'), 'utf8');
+          const rawKv = await readFile(srcPath, 'utf8');
+          const patchedKv = patchKeyValueOrStringsContent(rawKv, fileEntries);
+          if (patchedKv.updated) {
+            const destKv = join(payloadDir, relFile);
+            await mkdir(dirname(destKv), { recursive: true });
+            await writeFile(destKv, patchedKv.text, 'utf8');
             manifestFiles.push({
               packageRelative: relFile,
               gameRelative: relFile,
@@ -2383,14 +2592,58 @@ export async function buildLocalizationPackage(
         } catch {
           // Fall through
         }
-      } else if (lower.endsWith('.txt')) {
+      } else if (lower.endsWith('.yaml') || lower.endsWith('.yml')) {
+        try {
+          const rawYaml = await readFile(srcPath, 'utf8');
+          const patchedYaml = patchYamlTextContent(rawYaml, fileEntries);
+          if (patchedYaml.updated) {
+            const destYaml = join(payloadDir, relFile);
+            await mkdir(dirname(destYaml), { recursive: true });
+            await writeFile(destYaml, patchedYaml.text, 'utf8');
+            manifestFiles.push({
+              packageRelative: relFile,
+              gameRelative: relFile,
+              mode: 'replace',
+            });
+            continue;
+          }
+        } catch {
+          // Fall through
+        }
+      } else if (
+        lower.endsWith('.txt') ||
+        lower.endsWith('.lang') ||
+        lower.endsWith('.lng') ||
+        lower.endsWith('.loc') ||
+        lower.endsWith('.str') ||
+        lower.endsWith('.msg')
+      ) {
         try {
           const rawTxt = await readFile(srcPath, 'utf8');
-          const patchedTxt = patchPlainParagraphs(rawTxt, fileEntries);
-          if (patchedTxt.updated) {
+          let patchedText: string | null = null;
+          if (fileEntries.some((e) => /^(?:KV|STRINGS|VDF)\[/.test(e.context))) {
+            const r = patchKeyValueOrStringsContent(rawTxt, fileEntries);
+            if (r.updated) patchedText = r.text;
+          } else if (fileEntries.some((e) => /^SSV\[/.test(e.context))) {
+            const r = patchDelimitedTableText(rawTxt, fileEntries, ';', 'SSV');
+            if (r.updated) patchedText = r.text;
+          } else if (fileEntries.some((e) => /^TSV\[/.test(e.context))) {
+            const r = patchDelimitedTableText(rawTxt, fileEntries, '\t', 'TSV');
+            if (r.updated) patchedText = r.text;
+          } else if (fileEntries.some((e) => /^CSV\[/.test(e.context))) {
+            const r = patchDelimitedTableText(rawTxt, fileEntries, ',', 'CSV');
+            if (r.updated) patchedText = r.text;
+          } else if (fileEntries.some((e) => /^XML/.test(e.context))) {
+            const r = patchXmlTextContent(rawTxt, fileEntries);
+            if (r.updated) patchedText = r.text;
+          } else {
+            const r = patchPlainParagraphs(rawTxt, fileEntries);
+            if (r.updated) patchedText = r.text;
+          }
+          if (patchedText !== null) {
             const destTxt = join(payloadDir, relFile);
             await mkdir(dirname(destTxt), { recursive: true });
-            await writeFile(destTxt, patchedTxt.text, 'utf8');
+            await writeFile(destTxt, patchedText, 'utf8');
             manifestFiles.push({
               packageRelative: relFile,
               gameRelative: relFile,
@@ -2401,37 +2654,25 @@ export async function buildLocalizationPackage(
         } catch {
           // Fall through
         }
-      } else if (lower.endsWith('.xml')) {
+      } else if (
+        lower.endsWith('.xml') ||
+        lower.endsWith('.xliff') ||
+        lower.endsWith('.xlf') ||
+        lower.endsWith('.resx')
+      ) {
         try {
           const rawXml = await readFile(srcPath, 'utf8');
-          const byIdx = new Map<number, string>();
-          for (const item of fileEntries) {
-            const match = item.context.match(/^XML\[(\d+)\]$/);
-            if (match?.[1]) byIdx.set(Number.parseInt(match[1], 10), item.target);
-          }
-          if (byIdx.size > 0) {
-            let idx = 0;
-            let updatedAny = false;
-            const patchedXml = rawXml.replace(/>([^<>]{2,400})</g, (full) => {
-              const tr = byIdx.get(idx);
-              idx += 1;
-              if (tr !== undefined && tr.trim()) {
-                updatedAny = true;
-                return `>${tr}<`;
-              }
-              return full;
+          const patchedXml = patchXmlTextContent(rawXml, fileEntries);
+          if (patchedXml.updated) {
+            const destXml = join(payloadDir, relFile);
+            await mkdir(dirname(destXml), { recursive: true });
+            await writeFile(destXml, patchedXml.text, 'utf8');
+            manifestFiles.push({
+              packageRelative: relFile,
+              gameRelative: relFile,
+              mode: 'replace',
             });
-            if (updatedAny) {
-              const destXml = join(payloadDir, relFile);
-              await mkdir(dirname(destXml), { recursive: true });
-              await writeFile(destXml, patchedXml, 'utf8');
-              manifestFiles.push({
-                packageRelative: relFile,
-                gameRelative: relFile,
-                mode: 'replace',
-              });
-              continue;
-            }
+            continue;
           }
         } catch {
           // Fall through

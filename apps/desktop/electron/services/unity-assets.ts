@@ -30,6 +30,16 @@ export type UnityMonoStringEntry = {
   text: string;
 };
 
+export type UnityStructuredMonoEntry = {
+  pathId: string;
+  relOffset: number;
+  oldLen: number;
+  key: string;
+  format: 'I2' | 'StringTable';
+  localeCode?: string;
+  text: string;
+};
+
 export type MonoFieldEdit = {
   relOffset: number;
   oldLen: number;
@@ -229,16 +239,347 @@ export async function loadUnityMonoScriptNames(gamePath: string): Promise<Map<st
   return scriptNames;
 }
 
+function readUnityStringAt(
+  buf: Buffer,
+  offset: number,
+  endLimit: number,
+  maxLen = 262144,
+): { value: string; nextOffset: number; byteLen: number } | null {
+  if (offset < 0 || offset + 4 > endLimit) return null;
+  const len = buf.readInt32LE(offset);
+  if (len < 0 || len > maxLen) return null;
+  const aligned = pad4(len);
+  if (offset + 4 + aligned > endLimit) return null;
+  const raw = buf.subarray(offset + 4, offset + 4 + len);
+  const value = raw.toString('utf8');
+  if (value.includes('\uFFFD')) return null;
+  return {
+    value,
+    nextOffset: offset + 4 + aligned,
+    byteLen: len,
+  };
+}
+
+function tryParseI2LanguageSourceObject(
+  buf: Buffer,
+  abs: number,
+  byteSize: number,
+  pathId: string,
+): UnityStructuredMonoEntry[] | null {
+  if (byteSize < 64 || abs + byteSize > buf.length) return null;
+  const endLimit = abs + byteSize;
+
+  const nameRes = readUnityStringAt(buf, abs + 28, endLimit, 512);
+  if (!nameRes || !nameRes.value) return null;
+
+  const tryWithLayout = (
+    termsStartRel: number,
+    hasDescription: boolean,
+  ): UnityStructuredMonoEntry[] | null => {
+    let off = abs + termsStartRel;
+    if (off + 4 > endLimit) return null;
+    const termCount = buf.readInt32LE(off);
+    if (termCount <= 0 || termCount > 200_000) return null;
+    off += 4;
+
+    const parsedTerms: Array<{
+      term: string;
+      termType: number;
+      slots: Array<{ relOffset: number; byteLen: number; text: string }>;
+    }> = [];
+    let expectedLangCount = -1;
+
+    for (let i = 0; i < termCount; i += 1) {
+      const termStr = readUnityStringAt(buf, off, endLimit, 4096);
+      if (!termStr || termStr.value.length === 0) return null;
+      off = termStr.nextOffset;
+
+      if (off + 4 > endLimit) return null;
+      const termType = buf.readInt32LE(off);
+      if (termType < 0 || termType > 32) return null;
+      off += 4;
+
+      if (hasDescription) {
+        const descStr = readUnityStringAt(buf, off, endLimit, 16384);
+        if (!descStr) return null;
+        off = descStr.nextOffset;
+      }
+
+      if (off + 4 > endLimit) return null;
+      const langCount = buf.readInt32LE(off);
+      if (langCount <= 0 || langCount > 128) return null;
+      if (expectedLangCount < 0) expectedLangCount = langCount;
+      else if (langCount !== expectedLangCount) return null;
+      off += 4;
+
+      const slots: Array<{ relOffset: number; byteLen: number; text: string }> = [];
+      for (let j = 0; j < langCount; j += 1) {
+        const slotRel = off - abs;
+        const val = readUnityStringAt(buf, off, endLimit, 131072);
+        if (!val) return null;
+        slots.push({ relOffset: slotRel, byteLen: val.byteLen, text: val.value });
+        off = val.nextOffset;
+      }
+
+      if (off + 4 > endLimit) return null;
+      const flagCount = buf.readInt32LE(off);
+      if (flagCount < 0 || flagCount > 128) return null;
+      off += 4 + pad4(flagCount);
+      if (off + 4 > endLimit) return null;
+
+      const touchCount = buf.readInt32LE(off);
+      if (touchCount < 0 || touchCount > 128) return null;
+      off += 4;
+      for (let j = 0; j < touchCount; j += 1) {
+        const touchVal = readUnityStringAt(buf, off, endLimit, 131072);
+        if (!touchVal) return null;
+        off = touchVal.nextOffset;
+      }
+
+      parsedTerms.push({ term: termStr.value, termType, slots });
+    }
+
+    if (expectedLangCount <= 0) return null;
+
+    // Tìm mảng mLanguages (LanguageData[]) phía sau mTerms (cách nhau vài trường bool/int32)
+    let languages: Array<{ name: string; code: string }> | null = null;
+    for (let scan = off; scan + 4 <= Math.min(endLimit, off + 64); scan += 4) {
+      const mLangCount = buf.readInt32LE(scan);
+      if (mLangCount !== expectedLangCount) continue;
+
+      let lOff = scan + 4;
+      const candidateLangs: Array<{ name: string; code: string }> = [];
+      let valid = true;
+      for (let k = 0; k < mLangCount; k += 1) {
+        const lName = readUnityStringAt(buf, lOff, endLimit, 128);
+        if (!lName || !lName.value.trim()) {
+          valid = false;
+          break;
+        }
+        lOff = lName.nextOffset;
+        const lCode = readUnityStringAt(buf, lOff, endLimit, 64);
+        if (!lCode) {
+          valid = false;
+          break;
+        }
+        lOff = lCode.nextOffset;
+        if (lOff + 4 > endLimit) {
+          valid = false;
+          break;
+        }
+        lOff += 4; // Flags
+        candidateLangs.push({ name: lName.value, code: lCode.value });
+      }
+      if (valid && candidateLangs.length === expectedLangCount) {
+        languages = candidateLangs;
+        break;
+      }
+    }
+
+    if (!languages) return null;
+
+    let enIdx = languages.findIndex((l) => /^en(?:$|[-_])/i.test(l.code.trim()));
+    if (enIdx < 0) {
+      enIdx = languages.findIndex((l) => /^english/i.test(l.name.trim()));
+    }
+    if (enIdx < 0) {
+      // Fallback: chọn cột có nhiều chuỗi không rỗng nhất
+      let bestIdx = 0;
+      let bestCount = -1;
+      for (let c = 0; c < expectedLangCount; c += 1) {
+        let nonEmpty = 0;
+        for (const t of parsedTerms) {
+          if (t.termType === 0 && t.slots[c]?.text.trim()) nonEmpty += 1;
+        }
+        if (nonEmpty > bestCount) {
+          bestCount = nonEmpty;
+          bestIdx = c;
+        }
+      }
+      enIdx = bestIdx;
+    }
+
+    const localeCode = languages[enIdx]?.code || languages[enIdx]?.name;
+    const out: UnityStructuredMonoEntry[] = [];
+    for (const item of parsedTerms) {
+      if (item.termType !== 0) continue; // Chỉ lấy TermType.Text
+      const slot = item.slots[enIdx];
+      if (!slot || !slot.text.trim()) continue;
+      out.push({
+        pathId,
+        relOffset: slot.relOffset,
+        oldLen: slot.byteLen,
+        key: item.term,
+        format: 'I2',
+        localeCode,
+        text: slot.text,
+      });
+    }
+    return out;
+  };
+
+  const afterNameRel = nameRes.nextOffset - abs;
+  const maxHeaderScan = Math.min(byteSize - 16, afterNameRel + 48);
+  for (const hasDesc of [false, true]) {
+    for (let rel = afterNameRel; rel <= maxHeaderScan; rel += 4) {
+      const candidate = tryWithLayout(rel, hasDesc);
+      if (candidate && candidate.length > 0) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+function tryParseUnityStringTableObject(
+  buf: Buffer,
+  abs: number,
+  byteSize: number,
+  pathId: string,
+): { localeCode: string; entries: UnityStructuredMonoEntry[] } | null {
+  if (byteSize < 64 || abs + byteSize > buf.length) return null;
+  const endLimit = abs + byteSize;
+
+  const nameRes = readUnityStringAt(buf, abs + 28, endLimit, 512);
+  if (!nameRes || !nameRes.value) return null;
+
+  const afterNameRel = nameRes.nextOffset - abs;
+  // Unity Localization StringTable: m_LocaleId (string m_Code) + m_SharedData (PPtr 12B) + m_TableData (array)
+  for (let rel = afterNameRel; rel <= Math.min(byteSize - 24, afterNameRel + 16); rel += 4) {
+    let off = abs + rel;
+    const localeStr = readUnityStringAt(buf, off, endLimit, 64);
+    if (!localeStr || !/^[a-z]{2,3}(?:[-_][A-Za-z0-9]{2,8})*$/i.test(localeStr.value.trim())) {
+      continue;
+    }
+    off = localeStr.nextOffset;
+    // Bỏ qua m_SharedData (PPtr: fileID 4B + pathID 8B)
+    off += 12;
+    if (off + 4 > endLimit) continue;
+    const tableCount = buf.readInt32LE(off);
+    if (tableCount <= 0 || tableCount > 100_000) continue;
+    off += 4;
+
+    const entries: UnityStructuredMonoEntry[] = [];
+    let valid = true;
+    for (let i = 0; i < tableCount; i += 1) {
+      if (off + 12 > endLimit) {
+        valid = false;
+        break;
+      }
+      const mId = buf.readBigInt64LE(off).toString();
+      off += 8;
+      const slotRel = off - abs;
+      const locStr = readUnityStringAt(buf, off, endLimit, 131072);
+      if (!locStr) {
+        valid = false;
+        break;
+      }
+      off = locStr.nextOffset;
+      if (off + 4 > endLimit) {
+        valid = false;
+        break;
+      }
+      // m_Metadata (SharedTableData/Metadata list m_Items)
+      const metaCount = buf.readInt32LE(off);
+      if (metaCount < 0 || metaCount > 64) {
+        valid = false;
+        break;
+      }
+      off += 4;
+      if (metaCount > 0) {
+        // Mỗi metadata entry chứa type hash / PPtr; dừng nếu có metadata phức tạp ngoài khả năng bỏ qua
+        valid = false;
+        break;
+      }
+
+      if (locStr.value.trim()) {
+        entries.push({
+          pathId,
+          relOffset: slotRel,
+          oldLen: locStr.byteLen,
+          key: mId,
+          format: 'StringTable',
+          localeCode: localeStr.value.trim(),
+          text: locStr.value,
+        });
+      }
+    }
+
+    if (valid && entries.length > 0 && off <= endLimit) {
+      return { localeCode: localeStr.value.trim(), entries };
+    }
+  }
+  return null;
+}
+
+export function extractStructuredUnityLocalizationObjects(
+  buf: Buffer,
+  parsed: ParsedUnityAssetsFile,
+  scriptNamesByPid?: Map<string, string>,
+): { entries: UnityStructuredMonoEntry[]; handledPathIds: Set<string> } {
+  const entries: UnityStructuredMonoEntry[] = [];
+  const handledPathIds = new Set<string>();
+  const stringTables: Array<{ pathId: string; localeCode: string; entries: UnityStructuredMonoEntry[] }> = [];
+
+  for (const obj of parsed.objects) {
+    if (obj.classId !== 114 && obj.classId >= 0) continue;
+    if (obj.byteSize < 64) continue;
+
+    const abs = parsed.dataOffset + obj.byteStart;
+    if (abs + obj.byteSize > buf.length) continue;
+
+    const scriptPathId = obj.byteSize >= 28 ? buf.readBigInt64LE(abs + 20).toString() : '';
+    const scriptName = scriptNamesByPid?.get(scriptPathId) ?? '';
+    const isLikelyI2 = /LanguageSource/i.test(scriptName);
+    const isLikelyStringTable = /^StringTable$/i.test(scriptName);
+
+    // Kiểm tra nhanh tên đối tượng ở offset +28 để tránh thử parse mọi MonoBehaviour nhỏ không liên quan
+    const headName = readUnityStringAt(buf, abs + 28, abs + obj.byteSize, 256);
+    const nameLooksLikeI2 = Boolean(headName && /i2languages|languagesource/i.test(headName.value));
+
+    if (isLikelyI2 || nameLooksLikeI2 || obj.byteSize >= 4096) {
+      const i2Entries = tryParseI2LanguageSourceObject(buf, abs, obj.byteSize, obj.pathId);
+      if (i2Entries && i2Entries.length > 0) {
+        entries.push(...i2Entries);
+        handledPathIds.add(obj.pathId);
+        continue;
+      }
+    }
+
+    if (isLikelyStringTable || (headName && /table|string|local/i.test(headName.value))) {
+      const stRes = tryParseUnityStringTableObject(buf, abs, obj.byteSize, obj.pathId);
+      if (stRes && stRes.entries.length > 0) {
+        stringTables.push({ pathId: obj.pathId, ...stRes });
+        handledPathIds.add(obj.pathId);
+      }
+    }
+  }
+
+  if (stringTables.length > 0) {
+    const hasEnTable = stringTables.some((t) => /^en(?:$|[-_])/i.test(t.localeCode));
+    for (const table of stringTables) {
+      if (hasEnTable && !/^en(?:$|[-_])/i.test(table.localeCode)) {
+        continue;
+      }
+      entries.push(...table.entries);
+    }
+  }
+
+  return { entries, handledPathIds };
+}
+
 export function scanUnityMonoBehaviourStrings(
   buf: Buffer,
   parsed: ParsedUnityAssetsFile,
   scriptNamesByPid?: Map<string, string>,
+  skipPathIds?: Set<string>,
 ): UnityMonoStringEntry[] {
   const results: UnityMonoStringEntry[] = [];
 
   for (const obj of parsed.objects) {
     if (obj.classId !== 114 && obj.classId >= 0) continue;
-    if (obj.byteSize < 40 || obj.byteSize > 65536) continue;
+    if (skipPathIds?.has(obj.pathId)) continue;
+    if (obj.byteSize < 40 || obj.byteSize > 4 * 1024 * 1024) continue;
 
     const abs = parsed.dataOffset + obj.byteStart;
     if (abs + obj.byteSize > buf.length) continue;

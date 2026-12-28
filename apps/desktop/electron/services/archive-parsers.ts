@@ -53,10 +53,16 @@ export function decompressLz4Block(src: Buffer, uncompressedSize: number): Buffe
       throw new Error('LZ4 match out of bounds');
     }
 
-    // Copy byte-by-byte để hỗ trợ overlapping match (matchOffset < matchLen)
-    let copySrc = dOff - matchOffset;
-    for (let i = 0; i < matchLen; i += 1) {
-      dst[dOff++] = dst[copySrc++]!;
+    const copySrc = dOff - matchOffset;
+    if (matchOffset >= matchLen) {
+      dst.copy(dst, dOff, copySrc, copySrc + matchLen);
+      dOff += matchLen;
+    } else {
+      // Copy byte-by-byte khi match chồng lấn (matchOffset < matchLen)
+      let srcIdx = copySrc;
+      for (let i = 0; i < matchLen; i += 1) {
+        dst[dOff++] = dst[srcIdx++]!;
+      }
     }
   }
 
@@ -188,6 +194,191 @@ export function extractUnityFsSerializedBlobs(buf: Buffer): Array<{ name: string
     });
   }
   return out;
+}
+
+/**
+ * Đọc có chọn lọc chỉ các khối dữ liệu chứa SerializedFile (flags & 4 !== 0) từ UnityFS trên đĩa,
+ * bỏ qua toàn bộ dữ liệu .resS/.resource khổng lồ (texture/audio) để tránh đọc hàng GB không cần thiết.
+ */
+export async function extractUnityFsSerializedBlobsFromFile(
+  bundlePath: string,
+  options?: { maxNodeBytes?: number; maxBlockInfoBytes?: number },
+): Promise<Array<{ name: string; data: Buffer }>> {
+  const maxNodeBytes = options?.maxNodeBytes ?? 128 * 1024 * 1024;
+  const maxBlockInfoBytes = options?.maxBlockInfoBytes ?? 64 * 1024 * 1024;
+
+  const handle = await open(bundlePath, 'r');
+  try {
+    const st = await handle.stat();
+    if (st.size < 32) return [];
+
+    const hdrLen = Math.min(512, st.size);
+    const hdr = Buffer.alloc(hdrLen);
+    await handle.read(hdr, 0, hdrLen, 0);
+    if (hdr.subarray(0, 7).toString('ascii') !== 'UnityFS') return [];
+
+    let off = 0;
+    const readCString = (): string => {
+      const end = hdr.indexOf(0, off);
+      if (end < 0) return '';
+      const str = hdr.subarray(off, end).toString('utf8');
+      off = end + 1;
+      return str;
+    };
+
+    readCString(); // "UnityFS"
+    const formatVer = hdr.readUInt32BE(off);
+    off += 4;
+    readCString(); // unityVersion
+    readCString(); // engineVersion
+    if (off + 20 > hdr.length) return [];
+    const fileSize = Number(hdr.readBigInt64BE(off));
+    off += 8;
+    const compInfoSize = hdr.readUInt32BE(off);
+    off += 4;
+    const uncompInfoSize = hdr.readUInt32BE(off);
+    off += 4;
+    const flags = hdr.readUInt32BE(off);
+    off += 4;
+
+    if (fileSize <= 0 || compInfoSize <= 0 || uncompInfoSize <= 0 || uncompInfoSize > maxBlockInfoBytes) {
+      return [];
+    }
+    if (formatVer >= 7) {
+      off = (off + 15) & ~15;
+    }
+
+    const compType = flags & 0x3f;
+    const infoAtEnd = (flags & 0x80) !== 0;
+    const blockInfoOff = infoAtEnd ? st.size - compInfoSize : off;
+    if (blockInfoOff < 0 || blockInfoOff + compInfoSize > st.size) return [];
+
+    const compInfoBuf = Buffer.alloc(compInfoSize);
+    await handle.read(compInfoBuf, 0, compInfoSize, blockInfoOff);
+
+    let blockInfoBuf: Buffer;
+    if (compType === 0) {
+      blockInfoBuf = compInfoBuf;
+    } else if (compType === 2 || compType === 3) {
+      blockInfoBuf = decompressLz4Block(compInfoBuf, uncompInfoSize);
+    } else {
+      return [];
+    }
+
+    let bOff = 16;
+    if (bOff + 4 > blockInfoBuf.length) return [];
+    const blockCount = blockInfoBuf.readInt32BE(bOff);
+    bOff += 4;
+    if (blockCount < 0 || blockCount > 100_000) return [];
+
+    const blocks: Array<{ uStart: number; uEnd: number; uncompSize: number; compSize: number; flags: number; diskOff: number }> = [];
+    let dataOff = infoAtEnd ? off : off + compInfoSize;
+    if ((flags & 0x200) !== 0) {
+      dataOff = (dataOff + 15) & ~15;
+    }
+
+    let uCursor = 0;
+    let diskCursor = dataOff;
+    for (let i = 0; i < blockCount; i += 1) {
+      if (bOff + 10 > blockInfoBuf.length) return [];
+      const uSize = blockInfoBuf.readUInt32BE(bOff);
+      const cSize = blockInfoBuf.readUInt32BE(bOff + 4);
+      const bFlags = blockInfoBuf.readUInt16BE(bOff + 8);
+      bOff += 10;
+      if (diskCursor + cSize > st.size) return [];
+      blocks.push({
+        uStart: uCursor,
+        uEnd: uCursor + uSize,
+        uncompSize: uSize,
+        compSize: cSize,
+        flags: bFlags,
+        diskOff: diskCursor,
+      });
+      uCursor += uSize;
+      diskCursor += cSize;
+    }
+
+    if (bOff + 4 > blockInfoBuf.length) return [];
+    const dirCount = blockInfoBuf.readInt32BE(bOff);
+    bOff += 4;
+    if (dirCount < 0 || dirCount > 50_000) return [];
+
+    const serializedNodes: Array<{ offset: number; size: number; path: string }> = [];
+    for (let i = 0; i < dirCount; i += 1) {
+      if (bOff + 20 > blockInfoBuf.length) break;
+      const nodeOffset = Number(blockInfoBuf.readBigInt64BE(bOff));
+      const nodeSize = Number(blockInfoBuf.readBigInt64BE(bOff + 8));
+      const nodeFlags = blockInfoBuf.readUInt32BE(bOff + 16);
+      bOff += 20;
+      const end = blockInfoBuf.indexOf(0, bOff);
+      if (end < 0) break;
+      const nodePath = blockInfoBuf.subarray(bOff, end).toString('utf8');
+      bOff = end + 1;
+
+      const lowerNode = nodePath.toLowerCase();
+      const isStreamResource = lowerNode.endsWith('.ress') || lowerNode.endsWith('.resource');
+      if (
+        nodeSize > 0 &&
+        nodeSize <= maxNodeBytes &&
+        !isStreamResource &&
+        ((nodeFlags & 4) !== 0 || dirCount === 1)
+      ) {
+        serializedNodes.push({ offset: nodeOffset, size: nodeSize, path: nodePath });
+      }
+    }
+
+    if (serializedNodes.length === 0) return [];
+
+    // Giải nén theo cache block để không giải nén lại block dùng chung giữa nhiều node
+    const blockCache = new Map<number, Buffer>();
+    const readBlock = async (idx: number): Promise<Buffer | null> => {
+      const cached = blockCache.get(idx);
+      if (cached) return cached;
+      const blk = blocks[idx]!;
+      const bComp = blk.flags & 0x3f;
+      if (bComp !== 0 && bComp !== 2 && bComp !== 3) return null;
+      const raw = Buffer.alloc(blk.compSize);
+      await handle.read(raw, 0, blk.compSize, blk.diskOff);
+      const plain = bComp === 0 ? raw : decompressLz4Block(raw, blk.uncompSize);
+      blockCache.set(idx, plain);
+      return plain;
+    };
+
+    const out: Array<{ name: string; data: Buffer }> = [];
+    for (const node of serializedNodes) {
+      const nStart = node.offset;
+      const nEnd = node.offset + node.size;
+      const parts: Buffer[] = [];
+      let firstStart = -1;
+      let aborted = false;
+
+      for (let i = 0; i < blocks.length; i += 1) {
+        const blk = blocks[i]!;
+        if (blk.uEnd <= nStart || blk.uStart >= nEnd) continue;
+        if (firstStart < 0) firstStart = blk.uStart;
+        const plain = await readBlock(i);
+        if (!plain) {
+          aborted = true;
+          break;
+        }
+        parts.push(plain);
+      }
+
+      if (aborted || parts.length === 0 || firstStart < 0) continue;
+      const joined = parts.length === 1 ? parts[0]! : Buffer.concat(parts);
+      const relOff = nStart - firstStart;
+      if (relOff >= 0 && relOff + node.size <= joined.length) {
+        out.push({
+          name: node.path,
+          data: joined.subarray(relOff, relOff + node.size),
+        });
+      }
+    }
+
+    return out;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
 }
 
 export function patchUnityFsBundle(

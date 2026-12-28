@@ -17,9 +17,18 @@ export type DetectedDataFormat =
   | 'json'
   | 'xml'
   | 'po'
+  | 'pot'
   | 'csv'
   | 'tsv'
   | 'ini'
+  | 'yaml'
+  | 'properties'
+  | 'strings'
+  | 'xliff'
+  | 'resx'
+  | 'vdf'
+  | 'toml'
+  | 'arb'
   | 'rpy'
   | 'tscn'
   | 'srt'
@@ -163,18 +172,43 @@ export function detectTextEncoding(buf: Buffer): DetectedEncoding {
     return 'utf-16be';
   }
 
-  // Kiểm tra UTF-16 không BOM bằng tỷ lệ null byte xen kẽ
+  // Kiểm tra UTF-16 không BOM bằng tỷ lệ null byte xen kẽ kèm kiểm tra độ hợp lệ của lane ký tự
   if (buf.length >= 16) {
     let evenZero = 0;
     let oddZero = 0;
-    const sampleLen = Math.min(buf.length, 512);
+    let evenCtrl = 0;
+    let oddCtrl = 0;
+    let evenPrintable = 0;
+    let oddPrintable = 0;
+    const sampleLen = Math.min(buf.length, 512) & ~1;
     for (let i = 0; i < sampleLen; i += 2) {
-      if (buf[i] === 0) evenZero += 1;
-      if (i + 1 < sampleLen && buf[i + 1] === 0) oddZero += 1;
+      const e = buf[i]!;
+      const o = buf[i + 1]!;
+      if (e === 0) evenZero += 1;
+      else if (e < 0x20 && e !== 9 && e !== 10 && e !== 13) evenCtrl += 1;
+      else if (e >= 0x20 && e <= 0x7e) evenPrintable += 1;
+
+      if (o === 0) oddZero += 1;
+      else if (o < 0x20 && o !== 9 && o !== 10 && o !== 13) oddCtrl += 1;
+      else if (o >= 0x20 && o <= 0x7e) oddPrintable += 1;
     }
     const pairs = sampleLen / 2;
-    if (oddZero > pairs * 0.4 && evenZero < pairs * 0.1) return 'utf-16le';
-    if (evenZero > pairs * 0.4 && oddZero < pairs * 0.1) return 'utf-16be';
+    if (
+      oddZero > pairs * 0.4 &&
+      evenZero < pairs * 0.1 &&
+      evenCtrl <= pairs * 0.05 &&
+      evenPrintable >= pairs * 0.6
+    ) {
+      return 'utf-16le';
+    }
+    if (
+      evenZero > pairs * 0.4 &&
+      oddZero < pairs * 0.1 &&
+      oddCtrl <= pairs * 0.05 &&
+      oddPrintable >= pairs * 0.6
+    ) {
+      return 'utf-16be';
+    }
   }
 
   // Loại bỏ buffer nhị phân có byte điều khiển lạ
@@ -240,13 +274,25 @@ function inferStructuredTextFormat(
   const trimmed = headText.trimStart();
 
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    if (extLower === '.arb') {
+      return { format: 'arb', note: 'Phát hiện tệp đa ngôn ngữ ARB (JSON).' };
+    }
     return { format: 'json', note: 'Phát hiện cấu trúc JSON từ nội dung.' };
+  }
+  if (/<xliff\b/i.test(headText) && /<trans-unit\b/i.test(headText)) {
+    return { format: 'xliff', note: 'Phát hiện tệp bản địa hóa XLIFF.' };
+  }
+  if (extLower === '.resx' || (/<root[\s>]/i.test(headText) && /<data\s+name=/i.test(headText))) {
+    return { format: 'resx', note: 'Phát hiện tệp tài nguyên .NET/Unity RESX.' };
   }
   if (trimmed.startsWith('<?xml') || (/^<[A-Za-z_][\w:-]*[\s>]/.test(trimmed) && trimmed.includes('>'))) {
     return { format: 'xml', note: 'Phát hiện cấu trúc XML từ nội dung.' };
   }
   if (/^\s*msgid\s+"/m.test(headText) && /^\s*msgstr\s+"/m.test(headText)) {
-    return { format: 'po', note: 'Phát hiện cú pháp Gettext .po.' };
+    return {
+      format: extLower === '.pot' ? 'pot' : 'po',
+      note: extLower === '.pot' ? 'Phát hiện mẫu Gettext .pot.' : 'Phát hiện cú pháp Gettext .po.',
+    };
   }
   if (/^\s*WEBVTT\b/i.test(trimmed)) {
     return { format: 'vtt', note: 'Phát hiện phụ đề WebVTT.' };
@@ -263,6 +309,21 @@ function inferStructuredTextFormat(
   if (/^\s*(?:label\s+\w+\s*:|translate\s+\w+|define\s+config\.)/m.test(headText)) {
     return { format: 'rpy', note: 'Phát hiện mã kịch bản Ren’Py.' };
   }
+  if (/^\s*"(?:lang|Tokens)"\s*\{/im.test(headText) || extLower === '.vdf') {
+    return { format: 'vdf', note: 'Phát hiện định dạng KeyValues / Valve VDF.' };
+  }
+  if (extLower === '.strings' || /^\s*"(?:\\.|[^"\\])+"\s*=\s*"(?:\\.|[^"\\])*"\s*;/m.test(headText)) {
+    return { format: 'strings', note: 'Phát hiện tệp chuỗi Apple/Unity .strings.' };
+  }
+  if (extLower === '.properties') {
+    return { format: 'properties', note: 'Tệp chuỗi Java/ICU .properties.' };
+  }
+  if (extLower === '.yaml' || extLower === '.yml') {
+    return { format: 'yaml', note: 'Tệp cấu trúc YAML.' };
+  }
+  if (extLower === '.toml') {
+    return { format: 'toml', note: 'Tệp cấu trúc TOML.' };
+  }
 
   const lines = headText.split(/\r?\n/).filter((l) => l.trim().length > 0).slice(0, 8);
   if (lines.length >= 2) {
@@ -270,9 +331,19 @@ function inferStructuredTextFormat(
     if (iniCount >= Math.ceil(lines.length * 0.6)) {
       return { format: 'ini', note: 'Phát hiện cặp Key=Value (INI/CFG).' };
     }
+    const yamlCount = lines.filter((l) =>
+      /^(?:-\s+)?[A-Za-z0-9_.-]{1,64}\s*:\s*(?:\S.*)?$/.test(l.trim()),
+    ).length;
+    if (yamlCount >= Math.ceil(lines.length * 0.6) && !headText.includes(';')) {
+      return { format: 'yaml', note: 'Phát hiện cấu trúc YAML từ nội dung.' };
+    }
     const tabLines = lines.filter((l) => l.includes('\t')).length;
     if (tabLines >= Math.ceil(lines.length * 0.7)) {
       return { format: 'tsv', note: 'Phát hiện bảng phân tách Tab (TSV).' };
+    }
+    const semiLines = lines.filter((l) => l.includes(';')).length;
+    if (semiLines >= Math.ceil(lines.length * 0.7) && (extLower === '.csv' || lines[0]!.split(';').length >= 2)) {
+      return { format: 'csv', note: 'Phát hiện bảng phân tách chấm phẩy (;).' };
     }
     const commaLines = lines.filter((l) => l.includes(',')).length;
     if (extLower === '.csv' && commaLines >= 2) {
@@ -286,6 +357,8 @@ function inferStructuredTextFormat(
   if (extLower === '.json') return { format: 'json', note: 'Tệp JSON.' };
   if (extLower === '.xml') return { format: 'xml', note: 'Tệp XML.' };
   if (extLower === '.po') return { format: 'po', note: 'Tệp ngôn ngữ PO.' };
+  if (extLower === '.pot') return { format: 'pot', note: 'Tệp mẫu ngôn ngữ POT.' };
+  if (extLower === '.xliff' || extLower === '.xlf') return { format: 'xliff', note: 'Tệp XLIFF.' };
   if (extLower === '.rpy') return { format: 'rpy', note: 'Tệp kịch bản Ren’Py.' };
   if (extLower === '.srt') return { format: 'srt', note: 'Tệp phụ đề SRT.' };
   if (extLower === '.vtt') return { format: 'vtt', note: 'Tệp phụ đề VTT.' };
@@ -591,6 +664,20 @@ export async function inspectSingleFile(
           signatureNotes: `Unity SerializedFile v${ver}.`,
         };
       }
+    }
+
+    // Bỏ qua sớm các tệp tài nguyên nhị phân thuần túy để tránh nhận diện nhầm thành UTF-16
+    if (
+      ['.ress', '.resource', '.bank', '.ucas', '.ubulk', '.wem', '.bnk'].includes(extLower)
+    ) {
+      return {
+        ...baseRecord,
+        category: extLower === '.bank' || extLower === '.wem' || extLower === '.bnk' ? 'audio' : 'binary',
+        format: extLower === '.bank' || extLower === '.wem' || extLower === '.bnk' ? 'audio' : 'unknown',
+        encoding: 'binary',
+        hasTextPotential: false,
+        signatureNotes: `Tệp tài nguyên nhị phân (${extLower}).`,
+      };
     }
 
     // 2. Encoding & Text structure detection (không phụ thuộc extension)

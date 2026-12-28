@@ -68,9 +68,9 @@ export const ENGINE_CAPABILITIES: EngineCapabilityEntry[] = [
     badgeVariant: 'info',
     signatures: 'UnityPlayer.dll · *_Data/ · SerializedFile / UnityFS magic',
     supportedFormats: [
-      '.assets & level* (TextAsset JSON/PO/CSV/TXT, MonoBehaviour UI)',
-      'Tệp ghép .split0/.split1 & UnityFS không nén/LZ4',
-      'StreamingAssets (.json, .csv, .xml, .po, .srt)',
+      '.assets & level* (I2 LanguageSourceAsset, StringTable, TextAsset JSON/XML/PO/CSV/TXT, MonoBehaviour UI)',
+      'Tệp ghép .split0/.split1 & UnityFS không nén/LZ4 (đọc chọn lọc SerializedFile)',
+      'StreamingAssets & tệp mở (.json, .csv, .xml, .po, .yaml, .xliff, .resx, .strings, .srt)',
       'BepInEx / XUnity.AutoTranslator (nếu có sẵn)',
     ],
     patchMode: 'Vá tệp mở / .assets (kèm sao lưu đầy đủ nguyên bản trước khi ghi)',
@@ -101,7 +101,8 @@ export const ENGINE_CAPABILITIES: EngineCapabilityEntry[] = [
     badgeVariant: 'warning',
     signatures: 'PK (ZIP/.nw/.love), ASAR, BOM/UTF-8/UTF-16/Shift-JIS, PNG/JPG OCR',
     supportedFormats: [
-      '.json (kể cả Construct c2array), .po, .csv, .tsv, .xml, .ini, .cfg, .txt',
+      '.json (kể cả Construct c2array, .arb), .po/.pot, .csv/.tsv/SSV (;), .yaml/.yml, .xml/.xliff/.resx',
+      '.strings, .properties, .vdf, .toml, .ini, .cfg, .lang/.loc, .txt',
       'Phụ đề .srt, .vtt, .ass/.ssa',
       'Gói .nw, .love, .asar & OCR ảnh UI có chữ (tùy chọn)',
     ],

@@ -6,7 +6,7 @@ import {
   extractGodotSceneStrings,
   extractRenPyRpaEntry,
   extractSubtitleEntries,
-  extractUnityFsSerializedBlobs,
+  extractUnityFsSerializedBlobsFromFile,
   readGodotPckIndex,
   readRenPyRpaIndex,
 } from './archive-parsers';
@@ -19,6 +19,7 @@ import type { DetectedDataFormat, DetectedEncoding, FileCategory, GameAnalysisSu
 import { ocrImagesOfflineWindows } from './image-ocr';
 import { inspectPeBinary } from './pe-inspector';
 import {
+  extractStructuredUnityLocalizationObjects,
   loadUnityMonoScriptNames,
   parseUnityAssetsFile,
   scanUnityMonoBehaviourStrings,
@@ -164,6 +165,13 @@ const SKIP_DIRS = new Set([
   'crack',
 ]);
 
+function isSkippedDirName(dirName: string): boolean {
+  const lower = dirName.toLowerCase();
+  if (SKIP_DIRS.has(lower)) return true;
+  if (/(?:^|[._-])gse$|^gse[._-]|goldberg|linkneverdie/i.test(lower)) return true;
+  return false;
+}
+
 async function isDirectoryPath(targetPath: string): Promise<boolean> {
   try {
     return (await stat(targetPath)).isDirectory();
@@ -192,8 +200,7 @@ async function findNestedDirectories(
     }
     for (const entry of dirEntries) {
       if (!entry.isDirectory()) continue;
-      const lower = entry.name.toLowerCase();
-      if (SKIP_DIRS.has(lower)) continue;
+      if (isSkippedDirName(entry.name)) continue;
       const fullPath = join(dir, entry.name);
       if (await predicate(entry.name, fullPath)) {
         matched.push(fullPath);
@@ -224,8 +231,7 @@ async function collectFiles(
   for (const entry of entries) {
     const fullPath = join(dir, entry.name);
     if (entry.isDirectory()) {
-      const lower = entry.name.toLowerCase();
-      if (SKIP_DIRS.has(lower)) {
+      if (isSkippedDirName(entry.name)) {
         continue;
       }
       results.push(...(await collectFiles(fullPath, extensions, maxDepth, depth + 1)));
@@ -1235,7 +1241,10 @@ function isExcludedTextFile(lowerRel: string, fileLower: string): boolean {
     fileLower.endsWith('.runtimeconfig.json') ||
     fileLower.endsWith('-ofl.txt') ||
     fileLower === 'steamworks.net.txt' ||
+    fileLower === 'supported_languages.txt' ||
     fileLower === 'boot.config' ||
+    (fileLower === 'settings.ini' && /_data\/settings\.ini$/i.test(normalizedRel)) ||
+    /^huongdan(?:[._-].*)?\.txt$/i.test(fileLower) ||
     fileLower.startsWith('license') ||
     fileLower.startsWith('copying') ||
     fileLower.startsWith('readme') ||
@@ -1247,10 +1256,12 @@ function isExcludedTextFile(lowerRel: string, fileLower: string): boolean {
   );
 }
 
+type DelimitedPrefix = 'CSV' | 'TSV' | 'SSV' | 'PSV';
+
 function extractDelimitedTable(
   content: string,
-  delimiter: ',' | '\t',
-  prefix: 'CSV' | 'TSV',
+  delimiter: ',' | '\t' | ';' | '|',
+  prefix: DelimitedPrefix,
   fileLabel: string,
   skipEmptyOrNumeric: boolean,
   entries: ExtractedTextItem[],
@@ -1263,15 +1274,22 @@ function extractDelimitedTable(
   const consistentCols = rows.every((r) => r.length === expectedCols || r.length === 1);
   const headers = rows[0].map((h) => h.trim().toLowerCase());
   const hasLocHeader = headers.some((h) =>
-    /^(key|id|tag|context|en|english|text|source|dialogue|value|message|string)$/i.test(h),
+    /^(key|id|tag|context|term|en|en-us|en_us|en-gb|en_gb|english|source|original|text|dialogue|value|message|string|label|title|description|content|text_en|en_text)$/i.test(
+      h,
+    ),
   );
   if (rows.length >= 2 && !hasLocHeader && !consistentCols) {
     return false;
   }
 
-  const targetCol = headers.findIndex((h) =>
-    /^(en|english|text|source|dialogue|value|message|string)$/i.test(h),
+  let targetCol = headers.findIndex((h) =>
+    /^(en|en-us|en_us|en-gb|en_gb|english|text|source|dialogue|value|message|string|content|text_en|en_text)$/i.test(
+      h,
+    ),
   );
+  if (targetCol < 0 && hasLocHeader) {
+    targetCol = headers.findIndex((h) => /^en(?:[-_\s]|$)|english/i.test(h));
+  }
   const startRow = hasLocHeader ? 1 : 0;
   let added = false;
 
@@ -1292,7 +1310,7 @@ function extractDelimitedTable(
     } else {
       for (let c = 0; c < row.length; c += 1) {
         const cell = row[c] ?? '';
-        if (c === 0 && row.length > 1 && /^[A-Za-z0-9_.-]+$/.test(cell.trim())) {
+        if (c === 0 && row.length > 1 && /^[A-Za-z0-9_./:-]+$/.test(cell.trim())) {
           continue;
         }
         if (shouldKeepText(cell, skipEmptyOrNumeric)) {
@@ -1310,20 +1328,212 @@ function extractDelimitedTable(
   return added;
 }
 
+const DEDICATED_LOC_EXTS = new Set([
+  '.po',
+  '.pot',
+  '.csv',
+  '.tsv',
+  '.xliff',
+  '.xlf',
+  '.resx',
+  '.strings',
+  '.arb',
+  '.vdf',
+  '.properties',
+  '.yaml',
+  '.yml',
+  '.loc',
+  '.lng',
+  '.lang',
+  '.str',
+  '.msg',
+]);
+
 function isLocalizationCandidateFile(relPath: string): boolean {
   const lower = relPath.toLowerCase();
   const fileLower = basename(lower);
   if (isExcludedTextFile(lower, fileLower)) return false;
 
-  const isPo = lower.endsWith('.po');
-  const isCsv = lower.endsWith('.csv');
-  const isTsv = lower.endsWith('.tsv');
+  const ext = extname(lower);
+  if (DEDICATED_LOC_EXTS.has(ext)) return true;
+
   const looksLikeLocalizationPath =
     /(?:^|[\\/._-])(locale|locales|lang|langs|language|languages|localization|l10n|i18n|translation|translations|dialogue|dialogues|dialog|dialogs|story|script|scripts|chapter|chapters|quest|quests|item|items|skill|skills|ui|menu|menus|string|strings|text|texts|subtitle|subtitles|caption|captions|en|english|en-us|en_us|streamingassets|data)(?:$|[\\/._-])/i.test(
       lower,
     );
 
-  return isPo || isCsv || isTsv || looksLikeLocalizationPath;
+  return looksLikeLocalizationPath;
+}
+
+function decodeXmlEntities(value: string): string {
+  return value
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+function unescapeQuotedString(value: string): string {
+  return value
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '\r')
+    .replace(/\\t/g, '\t')
+    .replace(/\\"/g, '"')
+    .replace(/\\'/g, "'")
+    .replace(/\\\\/g, '\\');
+}
+
+function extractXmlEntries(
+  content: string,
+  fileLabel: string,
+  skipEmptyOrNumeric: boolean,
+  entries: ExtractedTextItem[],
+): boolean {
+  let added = false;
+
+  // CDATA blocks
+  let cdataIdx = 0;
+  for (const m of content.matchAll(/<!\[CDATA\[([\s\S]*?)\]\]>/g)) {
+    const val = (m[1] ?? '').trim();
+    if (shouldKeepText(val, skipEmptyOrNumeric)) {
+      entries.push({
+        id: randomUUID(),
+        file: fileLabel,
+        context: `XML_CDATA[${cdataIdx}]`,
+        source: val,
+      });
+      added = true;
+    }
+    cdataIdx += 1;
+  }
+
+  // Element inner text (không giới hạn 400 ký tự để không mất đoạn thoại/mô tả dài)
+  let idx = 0;
+  for (const match of content.matchAll(/>([^<>]+)</g)) {
+    const raw = match[1]?.trim() ?? '';
+    if (!raw || raw.startsWith('![')) {
+      idx += 1;
+      continue;
+    }
+    const val = decodeXmlEntities(raw);
+    if (shouldKeepText(val, skipEmptyOrNumeric)) {
+      entries.push({
+        id: randomUUID(),
+        file: fileLabel,
+        context: `XML[${idx}]`,
+        source: val,
+      });
+      added = true;
+    }
+    idx += 1;
+  }
+
+  // Translatable XML attributes (ví dụ <entry text="..." title="..." />)
+  let attrIdx = 0;
+  for (const match of content.matchAll(
+    /\b(?:text|title|label|description|caption|message|hint|tooltip|dialogue|value)="([^"\r\n]{2,1000})"/gi,
+  )) {
+    const val = decodeXmlEntities(match[1]?.trim() ?? '');
+    if (shouldKeepText(val, skipEmptyOrNumeric)) {
+      entries.push({
+        id: randomUUID(),
+        file: fileLabel,
+        context: `XML_ATTR[${attrIdx}]`,
+        source: val,
+      });
+      added = true;
+    }
+    attrIdx += 1;
+  }
+
+  return added;
+}
+
+const YAML_LANG_KEY_RE =
+  /^(?:en|en-us|en_us|en-gb|en_gb|english|fr|french|de|german|es|spanish|it|italian|ja|japanese|ko|korean|koreana|pl|polish|pt|pt-br|pt_br|portuguese|ru|russian|tr|turkish|zh|zh-cn|zh-tw|zh-hans|zh-hant|vi|vietnamese|uk|ukrainian|cs|czech|nl|dutch|th|thai|id|indonesian)$/i;
+
+function extractYamlEntries(
+  content: string,
+  fileLabel: string,
+  skipEmptyOrNumeric: boolean,
+  entries: ExtractedTextItem[],
+): boolean {
+  const lines = content.split(/\r?\n/);
+  const topKeys: string[] = [];
+  for (const raw of lines) {
+    if (!raw.trim() || raw.trim().startsWith('#') || raw.trim() === '---') continue;
+    const indent = raw.length - raw.trimStart().length;
+    if (indent === 0) {
+      const m = raw.match(/^([A-Za-z0-9_.-]+)\s*:/);
+      if (m?.[1]) topKeys.push(m[1]);
+    }
+  }
+  const hasEnTopKey =
+    topKeys.filter((k) => YAML_LANG_KEY_RE.test(k)).length >= 2 &&
+    topKeys.some((k) => /^(?:en|en-us|en_us|en-gb|en_gb|english)$/i.test(k));
+
+  let activeTopLangOk = true;
+  let added = false;
+
+  lines.forEach((rawLine, idx) => {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed === '---' || trimmed === '...') return;
+    const indent = rawLine.length - rawLine.trimStart().length;
+
+    const kvMatch = trimmed.match(/^([A-Za-z0-9_.-]+|"[^"]+"|'[^']+')\s*:\s*(.*)$/);
+    if (kvMatch) {
+      const rawKey = kvMatch[1]!.replace(/^['"]|['"]$/g, '');
+      const rawVal = kvMatch[2]!.trim();
+      if (indent === 0 && hasEnTopKey) {
+        activeTopLangOk = /^(?:en|en-us|en_us|en-gb|en_gb|english)$/i.test(rawKey);
+      }
+      if (!activeTopLangOk) return;
+      if (!rawVal || rawVal === '|' || rawVal === '>' || rawVal === '|-' || rawVal === '>-') return;
+      if (TECHNICAL_JSON_KEYS.has(rawKey.toLowerCase()) && !rawVal.includes(' ')) return;
+
+      let cleanVal = rawVal.replace(/\s+#.*$/, '').trim();
+      if (
+        (cleanVal.startsWith('"') && cleanVal.endsWith('"')) ||
+        (cleanVal.startsWith("'") && cleanVal.endsWith("'"))
+      ) {
+        cleanVal = unescapeQuotedString(cleanVal.slice(1, -1));
+      }
+      if (shouldKeepText(cleanVal, skipEmptyOrNumeric)) {
+        entries.push({
+          id: randomUUID(),
+          file: fileLabel,
+          context: `YAML[${idx}]`,
+          source: cleanVal,
+        });
+        added = true;
+      }
+      return;
+    }
+
+    if (!activeTopLangOk) return;
+    const listMatch = trimmed.match(/^-\s+(.+)$/);
+    if (listMatch?.[1]) {
+      let cleanVal = listMatch[1].trim().replace(/\s+#.*$/, '').trim();
+      if (
+        (cleanVal.startsWith('"') && cleanVal.endsWith('"')) ||
+        (cleanVal.startsWith("'") && cleanVal.endsWith("'"))
+      ) {
+        cleanVal = unescapeQuotedString(cleanVal.slice(1, -1));
+      }
+      if (shouldKeepText(cleanVal, skipEmptyOrNumeric)) {
+        entries.push({
+          id: randomUUID(),
+          file: fileLabel,
+          context: `YAML_LIST[${idx}]`,
+          source: cleanVal,
+        });
+        added = true;
+      }
+    }
+  });
+
+  return added;
 }
 
 function extractEntriesFromTextContent(
@@ -1363,7 +1573,7 @@ function extractEntriesFromTextContent(
     }
   }
 
-  if (lower.endsWith('.po') || detectedFormat === 'po') {
+  if (lower.endsWith('.po') || lower.endsWith('.pot') || detectedFormat === 'po' || detectedFormat === 'pot') {
     const poItems = parsePoEntries(content);
     for (const item of poItems) {
       if (shouldKeepText(item.idText, skipEmptyOrNumeric)) {
@@ -1380,12 +1590,13 @@ function extractEntriesFromTextContent(
     lower.endsWith('.srt') ||
     lower.endsWith('.vtt') ||
     lower.endsWith('.ass') ||
+    lower.endsWith('.ssa') ||
     detectedFormat === 'srt' ||
     detectedFormat === 'vtt' ||
     detectedFormat === 'ass'
   ) {
     const subFmt =
-      lower.endsWith('.ass') || detectedFormat === 'ass'
+      lower.endsWith('.ass') || lower.endsWith('.ssa') || detectedFormat === 'ass'
         ? 'ass'
         : lower.endsWith('.vtt') || detectedFormat === 'vtt'
           ? 'vtt'
@@ -1440,14 +1651,10 @@ function extractEntriesFromTextContent(
       }
     });
   } else if (lower.endsWith('.csv') || detectedFormat === 'csv') {
-    extractedFromFile = extractDelimitedTable(
-      content,
-      ',',
-      'CSV',
-      relLabel,
-      skipEmptyOrNumeric,
-      entries,
-    );
+    extractedFromFile =
+      extractDelimitedTable(content, ',', 'CSV', relLabel, skipEmptyOrNumeric, entries) ||
+      extractDelimitedTable(content, ';', 'SSV', relLabel, skipEmptyOrNumeric, entries) ||
+      extractDelimitedTable(content, '|', 'PSV', relLabel, skipEmptyOrNumeric, entries);
   } else if (lower.endsWith('.tsv') || detectedFormat === 'tsv') {
     extractedFromFile = extractDelimitedTable(
       content,
@@ -1457,7 +1664,12 @@ function extractEntriesFromTextContent(
       skipEmptyOrNumeric,
       entries,
     );
-  } else if (lower.endsWith('.json') || detectedFormat === 'json') {
+  } else if (
+    lower.endsWith('.json') ||
+    lower.endsWith('.arb') ||
+    detectedFormat === 'json' ||
+    detectedFormat === 'arb'
+  ) {
     try {
       const parsed = JSON.parse(content) as unknown;
       const before = entries.length;
@@ -1473,17 +1685,99 @@ function extractEntriesFromTextContent(
     } catch {
       extractedFromFile = false;
     }
-  } else if (lower.endsWith('.ini') || lower.endsWith('.cfg') || detectedFormat === 'ini') {
+  } else if (lower.endsWith('.xliff') || lower.endsWith('.xlf') || detectedFormat === 'xliff') {
+    let idx = 0;
+    for (const m of content.matchAll(/<source\b[^>]*>([\s\S]*?)<\/source>/gi)) {
+      const val = decodeXmlEntities((m[1] ?? '').replace(/<[^>]+>/g, '').trim());
+      if (shouldKeepText(val, skipEmptyOrNumeric)) {
+        entries.push({
+          id: randomUUID(),
+          file: relLabel,
+          context: `XLIFF[${idx}]`,
+          source: val,
+        });
+        extractedFromFile = true;
+      }
+      idx += 1;
+    }
+  } else if (lower.endsWith('.resx') || detectedFormat === 'resx') {
+    for (const m of content.matchAll(
+      /<data\s+[^>]*name="([^"]+)"[^>]*>[\s\S]*?<value>([\s\S]*?)<\/value>[\s\S]*?<\/data>/gi,
+    )) {
+      const key = m[1] ?? '';
+      const val = decodeXmlEntities((m[2] ?? '').trim());
+      if (!key.startsWith('>>') && shouldKeepText(val, skipEmptyOrNumeric)) {
+        entries.push({
+          id: randomUUID(),
+          file: relLabel,
+          context: `RESX[${key}]`,
+          source: val,
+        });
+        extractedFromFile = true;
+      }
+    }
+  } else if (lower.endsWith('.xml') || detectedFormat === 'xml') {
+    extractedFromFile = extractXmlEntries(content, relLabel, skipEmptyOrNumeric, entries);
+  } else if (lower.endsWith('.strings') || detectedFormat === 'strings') {
+    const lines = content.split(/\r?\n/);
+    lines.forEach((rawLine, idx) => {
+      const m = rawLine.trim().match(/^"((?:\\.|[^"\\])+)"\s*=\s*"((?:\\.|[^"\\])*)"\s*;?$/);
+      if (!m?.[2]) return;
+      const val = unescapeQuotedString(m[2]);
+      if (shouldKeepText(val, skipEmptyOrNumeric)) {
+        entries.push({
+          id: randomUUID(),
+          file: relLabel,
+          context: `STRINGS[${idx}]`,
+          source: val,
+        });
+        extractedFromFile = true;
+      }
+    });
+  } else if (lower.endsWith('.vdf') || detectedFormat === 'vdf') {
+    const lines = content.split(/\r?\n/);
+    lines.forEach((rawLine, idx) => {
+      const m = rawLine.trim().match(/^"((?:\\.|[^"\\])+)"\s+"((?:\\.|[^"\\])+)"$/);
+      if (!m?.[1] || !m?.[2]) return;
+      const keyLower = m[1].toLowerCase();
+      if (keyLower === 'language' || keyLower === 'lang') return;
+      const val = unescapeQuotedString(m[2]);
+      if (shouldKeepText(val, skipEmptyOrNumeric)) {
+        entries.push({
+          id: randomUUID(),
+          file: relLabel,
+          context: `VDF[${idx}]`,
+          source: val,
+        });
+        extractedFromFile = true;
+      }
+    });
+  } else if (lower.endsWith('.yaml') || lower.endsWith('.yml') || detectedFormat === 'yaml') {
+    extractedFromFile = extractYamlEntries(content, relLabel, skipEmptyOrNumeric, entries);
+  } else if (
+    lower.endsWith('.ini') ||
+    lower.endsWith('.cfg') ||
+    lower.endsWith('.properties') ||
+    lower.endsWith('.toml') ||
+    detectedFormat === 'ini' ||
+    detectedFormat === 'properties' ||
+    detectedFormat === 'toml'
+  ) {
     const lines = content.split(/\r?\n/);
     lines.forEach((rawLine, idx) => {
       const trimmed = rawLine.trim();
-      if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';') || trimmed.startsWith('[')) {
+      if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';') || trimmed.startsWith('!') || trimmed.startsWith('[')) {
         return;
       }
-      const eqIdx = rawLine.indexOf('=');
-      if (eqIdx <= 0) return;
-      const val = rawLine.slice(eqIdx + 1).trim();
-      const cleanVal = val.replace(/^"(.*)"$/, '$1');
+      const sepIdx = rawLine.indexOf('=');
+      if (sepIdx <= 0) return;
+      const key = rawLine.slice(0, sepIdx).trim().toLowerCase();
+      if (TECHNICAL_JSON_KEYS.has(key)) return;
+      const val = rawLine.slice(sepIdx + 1).trim();
+      const cleanVal =
+        (val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))
+          ? unescapeQuotedString(val.slice(1, -1))
+          : val;
       if (shouldKeepText(cleanVal, skipEmptyOrNumeric)) {
         entries.push({
           id: randomUUID(),
@@ -1494,38 +1788,8 @@ function extractEntriesFromTextContent(
         extractedFromFile = true;
       }
     });
-  } else if (lower.endsWith('.xml') || detectedFormat === 'xml') {
-    const matches = content.matchAll(/>([^<>]{2,400})</g);
-    let idx = 0;
-    for (const match of matches) {
-      const val = match[1]?.trim() ?? '';
-      if (shouldKeepText(val, skipEmptyOrNumeric)) {
-        entries.push({
-          id: randomUUID(),
-          file: relLabel,
-          context: `XML[${idx}]`,
-          source: val,
-        });
-        extractedFromFile = true;
-      }
-      idx += 1;
-    }
-  } else if (lower.endsWith('.txt')) {
-    const paragraphs = content.split(/\r?\n\r?\n+/);
-    paragraphs.forEach((para, idx) => {
-      const trimmed = para.trim();
-      if (trimmed.includes(' ') && shouldKeepText(trimmed, skipEmptyOrNumeric)) {
-        entries.push({
-          id: randomUUID(),
-          file: relLabel,
-          context: `TXT[${idx}]`,
-          source: trimmed,
-        });
-        extractedFromFile = true;
-      }
-    });
   } else {
-    // Hỗ trợ extension tùy chỉnh do người dùng cấu hình (thử JSON -> KV -> dòng văn bản)
+    // Hỗ trợ .txt, .lang, .lng, .loc, .str, .msg và extension tùy chỉnh: tự nhận diện cấu trúc nội dung
     const trimmedContent = content.trim();
     if (trimmedContent.startsWith('{') || trimmedContent.startsWith('[')) {
       try {
@@ -1539,24 +1803,125 @@ function extractEntriesFromTextContent(
           spriteFontCharset,
           parserConfig?.customJsonKeys,
         );
-        return entries.length > before;
+        if (entries.length > before) return true;
       } catch {
         // fallback bên dưới
       }
     }
-    const lines = content.split(/\r?\n/);
-    lines.forEach((line, idx) => {
-      const t = line.trim();
-      if (t.includes(' ') && shouldKeepText(t, skipEmptyOrNumeric)) {
-        entries.push({
-          id: randomUUID(),
-          file: relLabel,
-          context: `Custom[${idx}]`,
-          source: t,
-        });
-        extractedFromFile = true;
+    if (trimmedContent.startsWith('<?xml') || (/^<[A-Za-z_][\w:-]*[\s>]/.test(trimmedContent) && trimmedContent.includes('>'))) {
+      if (extractXmlEntries(content, relLabel, skipEmptyOrNumeric, entries)) return true;
+    }
+    if (/^\s*msgid\s+"/m.test(content) && /^\s*msgstr\s+"/m.test(content)) {
+      const poItems = parsePoEntries(content);
+      for (const item of poItems) {
+        if (shouldKeepText(item.idText, skipEmptyOrNumeric)) {
+          entries.push({
+            id: randomUUID(),
+            file: relLabel,
+            context: 'Tệp ngôn ngữ .po',
+            source: item.idText,
+          });
+          extractedFromFile = true;
+        }
       }
+      if (extractedFromFile) return true;
+    }
+    if (/^\s*"(?:lang|Tokens)"\s*\{/im.test(content)) {
+      const lines = content.split(/\r?\n/);
+      lines.forEach((rawLine, idx) => {
+        const m = rawLine.trim().match(/^"((?:\\.|[^"\\])+)"\s+"((?:\\.|[^"\\])+)"$/);
+        if (!m?.[1] || !m?.[2]) return;
+        const val = unescapeQuotedString(m[2]);
+        if (shouldKeepText(val, skipEmptyOrNumeric)) {
+          entries.push({
+            id: randomUUID(),
+            file: relLabel,
+            context: `VDF[${idx}]`,
+            source: val,
+          });
+          extractedFromFile = true;
+        }
+      });
+      if (extractedFromFile) return true;
+    }
+    if (
+      (content.includes('\t') && extractDelimitedTable(content, '\t', 'TSV', relLabel, skipEmptyOrNumeric, entries)) ||
+      (content.includes(';') && extractDelimitedTable(content, ';', 'SSV', relLabel, skipEmptyOrNumeric, entries)) ||
+      (content.includes(',') && extractDelimitedTable(content, ',', 'CSV', relLabel, skipEmptyOrNumeric, entries))
+    ) {
+      return true;
+    }
+
+    // Thử dạng Key=Value nếu đa số dòng hợp lệ có dấu '='
+    const nonEmptyLines = content.split(/\r?\n/).filter((l) => {
+      const t = l.trim();
+      return t.length > 0 && !t.startsWith('#') && !t.startsWith(';');
     });
+    const kvLines = nonEmptyLines.filter((l) => /^[^=\r\n]{1,64}=.+/.test(l.trim()));
+    if (nonEmptyLines.length >= 2 && kvLines.length >= Math.ceil(nonEmptyLines.length * 0.6)) {
+      content.split(/\r?\n/).forEach((rawLine, idx) => {
+        const trimmed = rawLine.trim();
+        if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';') || trimmed.startsWith('[')) return;
+        const eqIdx = rawLine.indexOf('=');
+        if (eqIdx <= 0) return;
+        const val = rawLine.slice(eqIdx + 1).trim().replace(/^"(.*)"$/, '$1');
+        if (shouldKeepText(val, skipEmptyOrNumeric)) {
+          entries.push({
+            id: randomUUID(),
+            file: relLabel,
+            context: `KV[${idx}]`,
+            source: val,
+          });
+          extractedFromFile = true;
+        }
+      });
+      if (extractedFromFile) return true;
+    }
+
+    // Văn bản thuần: ưu tiên tách từng đoạn nếu có dòng trống phân cách, hoặc từng dòng nếu là danh sách chuỗi
+    const paragraphs = content.split(/\r?\n\r?\n+/);
+    if (paragraphs.length > 1 || lower.endsWith('.txt')) {
+      if (paragraphs.length === 1 && nonEmptyLines.length >= 2) {
+        content.split(/\r?\n/).forEach((line, idx) => {
+          const t = line.trim();
+          if (shouldKeepText(t, skipEmptyOrNumeric) && (t.includes(' ') || isLocalizationCandidateFile(relLabel))) {
+            entries.push({
+              id: randomUUID(),
+              file: relLabel,
+              context: `LINE[${idx}]`,
+              source: t,
+            });
+            extractedFromFile = true;
+          }
+        });
+      } else {
+        paragraphs.forEach((para, idx) => {
+          const trimmed = para.trim();
+          if (trimmed.includes(' ') && shouldKeepText(trimmed, skipEmptyOrNumeric)) {
+            entries.push({
+              id: randomUUID(),
+              file: relLabel,
+              context: `TXT[${idx}]`,
+              source: trimmed,
+            });
+            extractedFromFile = true;
+          }
+        });
+      }
+    } else {
+      content.split(/\r?\n/).forEach((line, idx) => {
+        const t = line.trim();
+        if (t.includes(' ') && shouldKeepText(t, skipEmptyOrNumeric)) {
+          entries.push({
+            id: randomUUID(),
+            file: relLabel,
+            context: `Custom[${idx}]`,
+            source: t,
+          });
+          extractedFromFile = true;
+        }
+      });
+    }
   }
 
   return extractedFromFile;
@@ -1569,9 +1934,18 @@ const STRUCTURED_TEXT_FORMATS = new Set<DetectedDataFormat>([
   'json',
   'xml',
   'po',
+  'pot',
   'csv',
   'tsv',
   'ini',
+  'yaml',
+  'properties',
+  'strings',
+  'xliff',
+  'resx',
+  'vdf',
+  'toml',
+  'arb',
   'tscn',
   'srt',
   'vtt',
@@ -1621,18 +1995,34 @@ async function extractGenericTextFiles(
 ): Promise<ExtractGameTextResult> {
   const baseExts = [
     '.po',
+    '.pot',
     '.json',
+    '.arb',
     '.csv',
     '.tsv',
     '.ini',
     '.cfg',
     '.xml',
+    '.xliff',
+    '.xlf',
+    '.resx',
+    '.strings',
+    '.properties',
+    '.yaml',
+    '.yml',
+    '.toml',
+    '.vdf',
+    '.loc',
+    '.lng',
+    '.lang',
+    '.str',
+    '.msg',
     '.txt',
     '.tscn',
     '.tres',
   ];
   if (parserConfig?.includeSubtitles !== false) {
-    baseExts.push('.srt', '.vtt', '.ass');
+    baseExts.push('.srt', '.vtt', '.ass', '.ssa');
   }
   if (engine === 'TyranoBuilder') {
     baseExts.push('.ks');
@@ -1673,7 +2063,20 @@ async function extractGenericTextFiles(
       !isCustomExt &&
       !isSubOrKs &&
       !isLocalizationCandidateFile(rel) &&
-      !(isStructuredLoc && (detectedFormat === 'po' || detectedFormat === 'csv' || detectedFormat === 'tsv'))
+      !(
+        isStructuredLoc &&
+        (detectedFormat === 'po' ||
+          detectedFormat === 'pot' ||
+          detectedFormat === 'csv' ||
+          detectedFormat === 'tsv' ||
+          detectedFormat === 'xliff' ||
+          detectedFormat === 'resx' ||
+          detectedFormat === 'strings' ||
+          detectedFormat === 'vdf' ||
+          detectedFormat === 'arb' ||
+          detectedFormat === 'yaml' ||
+          detectedFormat === 'properties')
+      )
     ) {
       if (isExcludedTextFile(lowerRel, basename(lowerRel))) {
         fileReports.push({
@@ -2115,7 +2518,21 @@ function extractTextItemsFromJsonContent(
     } else if (Array.isArray(node)) {
       node.forEach((item, idx) => walk(item, `${keyPath}[${idx}]`, lastKey));
     } else if (node && typeof node === 'object') {
-      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      const objEntries = Object.entries(node as Record<string, unknown>);
+      // Nếu object có các khóa ngôn ngữ song song (vd { en: "...", fr: "...", de: "..." }), chỉ lấy nhánh Tiếng Anh
+      const langEntries = objEntries.filter(([k]) => YAML_LANG_KEY_RE.test(k.trim()));
+      const enEntry = langEntries.find(([k]) =>
+        /^(?:en|en-us|en_us|en-gb|en_gb|english)$/i.test(k.trim()),
+      );
+      if (langEntries.length >= 2 && enEntry) {
+        const [k, v] = enEntry;
+        walk(v, keyPath ? `${keyPath}.${k}` : k, k);
+        return;
+      }
+
+      for (const [k, v] of objEntries) {
+        // Bỏ qua khóa metadata @key của tệp .arb
+        if (k.startsWith('@')) continue;
         walk(v, keyPath ? `${keyPath}.${k}` : k, k);
       }
     }
@@ -2251,6 +2668,8 @@ async function extractUnityBinaryAssets(
   const LANG_TEXTASSET_NAME_RE =
     /^(?:en|english|en-us|en_us|en-gb|en_gb|fr|french|de|german|es|spanish|es-419|es-es|es-mx|it|italian|ja|japanese|ko|korean|koreana|pl|polish|pt|pt-br|pt-pt|portuguese|brazilian|ru|russian|tr|turkish|zh|zh-cn|zh-tw|zh-hans|zh-hant|schinese|tchinese|vi|vietnamese|uk|ukrainian|cs|czech|nl|dutch|th|thai|id|indonesian|bg|bulgarian|ro|romanian|el|greek|nb|no|norwegian|fi|finnish|sv|swedish|da|danish|ar|arabic|fa|hu|hungarian|qps-cjk|qps-tall)$/i;
 
+  const scriptNames = await loadUnityMonoScriptNames(unityBasePath);
+  const handledMonoIdsByAsset = new Map<string, Set<string>>();
   const monoScanPaths: Array<{ assetFilePath: string; relAsset: string }> = [];
   const monoScanBuffers: Array<{ buf: Buffer; relAsset: string; forceMono: boolean }> = [];
   const processSerializedAssetBuffer = (
@@ -2285,8 +2704,28 @@ async function extractUnityBinaryAssets(
     }
 
     const beforeAsset = entries.length;
+    let foundStructuredLocalization = false;
+
+    // 1. Trích xuất các đối tượng bản địa hóa có cấu trúc (I2 LanguageSourceAsset / Unity StringTable)
+    if (!basename(relAsset).toLowerCase().startsWith('globalgamemanagers')) {
+      const structured = extractStructuredUnityLocalizationObjects(buf, parsedAsset, scriptNames);
+      if (structured.handledPathIds.size > 0) {
+        handledMonoIdsByAsset.set(relAsset, structured.handledPathIds);
+      }
+      for (const m of structured.entries) {
+        if (!shouldKeepText(m.text, skipEmptyOrNumeric)) continue;
+        entries.push({
+          id: randomUUID(),
+          file: `${relAsset}::mono`,
+          context: `${m.format} [${m.key}] @ MB[${m.pathId},${m.relOffset},${m.oldLen}]`,
+          source: m.text,
+        });
+        foundStructuredLocalization = true;
+      }
+    }
+
+    // 2. Trích xuất TextAsset (JSON, XML, PO, CSV/TSV/SSV, YAML, .strings, KV, TXT...)
     if (parsedAsset.textAssets.length > 0) {
-      let foundStructuredLocalization = false;
       const poAssets: typeof parsedAsset.textAssets = [];
       const textAssetNamesLower = new Set(parsedAsset.textAssets.map((t) => t.name.toLowerCase()));
       const langAssets = parsedAsset.textAssets.filter((t) => LANG_TEXTASSET_NAME_RE.test(t.name.trim()));
@@ -2366,7 +2805,15 @@ async function extractUnityBinaryAssets(
             // Luôn bỏ qua bước đọc văn bản thuần nếu tệp đã là JSON hợp lệ (ví dụ file animation/số liệu)
             continue;
           } catch {
-            // Không phải JSON hợp lệ -> thử CSV/TSV hoặc văn bản thuần bên dưới
+            // Không phải JSON hợp lệ -> thử XML/CSV/TSV/YAML hoặc văn bản thuần bên dưới
+          }
+        }
+
+        if (trimmed.startsWith('<?xml') || (/^<[A-Za-z_][\w:-]*[\s>]/.test(trimmed) && trimmed.includes('>'))) {
+          const beforeXml = entries.length;
+          if (extractXmlEntries(ta.scriptText, fileLabel, skipEmptyOrNumeric, entries) && entries.length > beforeXml) {
+            foundStructuredLocalization = true;
+            continue;
           }
         }
 
@@ -2376,6 +2823,17 @@ async function extractUnityBinaryAssets(
           extractDelimitedTable(ta.scriptText, '\t', 'TSV', fileLabel, skipEmptyOrNumeric, entries)
         ) {
           if (entries.length > beforeTsv) {
+            foundStructuredLocalization = true;
+            continue;
+          }
+        }
+
+        const beforeSsv = entries.length;
+        if (
+          ta.scriptText.includes(';') &&
+          extractDelimitedTable(ta.scriptText, ';', 'SSV', fileLabel, skipEmptyOrNumeric, entries)
+        ) {
+          if (entries.length > beforeSsv) {
             foundStructuredLocalization = true;
             continue;
           }
@@ -2448,10 +2906,10 @@ async function extractUnityBinaryAssets(
           }
         }
       }
+    }
 
-      if (foundStructuredLocalization && !scannedFiles.includes(relAsset)) {
-        scannedFiles.push(relAsset);
-      }
+    if (foundStructuredLocalization && !scannedFiles.includes(relAsset)) {
+      scannedFiles.push(relAsset);
     }
 
     const added = entries.length - beforeAsset;
@@ -2519,9 +2977,10 @@ async function extractUnityBinaryAssets(
     }
   }
 
-  // Hỗ trợ giải nén sơ cấp gói UnityFS (data.unity3d / *.bundle LZ4)
-  for (const bundlePath of bundleFiles) {
+  // Hỗ trợ giải nén chọn lọc gói UnityFS (data.unity3d / *.bundle LZ4)
+  for (let bIdx = 0; bIdx < bundleFiles.length; bIdx += 1) {
     if (signal?.aborted) break;
+    const bundlePath = bundleFiles[bIdx]!;
     const bundleRel = relative(gamePath, bundlePath).replace(/\\/g, '/');
     try {
       const info = await stat(bundlePath);
@@ -2535,15 +2994,14 @@ async function extractUnityBinaryAssets(
         });
         continue;
       }
-      const bundleBuf = await readFile(bundlePath);
-      const blobs = extractUnityFsSerializedBlobs(bundleBuf);
+      const blobs = await extractUnityFsSerializedBlobsFromFile(bundlePath);
       if (blobs.length === 0) {
         fileReports.push({
           file: bundleRel,
           format: 'UnityFS Bundle',
           status: 'skipped',
           extractedCount: 0,
-          message: 'UnityFS nén LZMA hoặc chưa có bảng block LZ4',
+          message: 'Bundle chỉ chứa tài nguyên media hoặc dùng nén LZMA',
         });
         continue;
       }
@@ -2561,18 +3019,24 @@ async function extractUnityBinaryAssets(
         message: err instanceof Error ? err.message : String(err),
       });
     }
+    if ((bIdx + 1) % 8 === 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
   }
 
   if (allowMonoFallback && (entries.length === 0 || monoScanBuffers.some((b) => b.forceMono)) && !signal?.aborted) {
-    const scriptNames = await loadUnityMonoScriptNames(unityBasePath);
-
     for (const item of monoScanBuffers) {
       if (signal?.aborted) break;
       if (!item.forceMono && entries.length > 0) continue;
       try {
         const parsed = parseUnityAssetsFile(item.buf);
         if (!parsed) continue;
-        const monoStrings = scanUnityMonoBehaviourStrings(item.buf, parsed, scriptNames);
+        const monoStrings = scanUnityMonoBehaviourStrings(
+          item.buf,
+          parsed,
+          scriptNames,
+          handledMonoIdsByAsset.get(item.relAsset),
+        );
         if (monoStrings.length === 0) continue;
         for (const m of monoStrings) {
           entries.push({
@@ -2603,7 +3067,12 @@ async function extractUnityBinaryAssets(
           const buf = await readFile(item.assetFilePath);
           const parsed = parseUnityAssetsFile(buf);
           if (!parsed) continue;
-          const monoStrings = scanUnityMonoBehaviourStrings(buf, parsed, scriptNames);
+          const monoStrings = scanUnityMonoBehaviourStrings(
+            buf,
+            parsed,
+            scriptNames,
+            handledMonoIdsByAsset.get(item.relAsset),
+          );
           if (monoStrings.length === 0) continue;
           for (const m of monoStrings) {
             entries.push({
@@ -3068,6 +3537,7 @@ export async function extractGameText(params: {
         params.skipEmptyOrNumeric,
         parserConfig,
         signal,
+        analysis,
       ),
       extractUnityBinaryAssets(
         params.gamePath,
