@@ -29,6 +29,9 @@ export type DetectedDataFormat =
   | 'vdf'
   | 'toml'
   | 'arb'
+  | 'lua'
+  | 'html'
+  | 'markdown'
   | 'rpy'
   | 'tscn'
   | 'srt'
@@ -323,6 +326,15 @@ function inferStructuredTextFormat(
   }
   if (extLower === '.toml') {
     return { format: 'toml', note: 'Tệp cấu trúc TOML.' };
+  }
+  if (extLower === '.lua') {
+    return { format: 'lua', note: 'Tệp bảng dữ liệu / kịch bản Lua.' };
+  }
+  if (extLower === '.html' || extLower === '.htm') {
+    return { format: 'html', note: 'Tệp HTML / Twine.' };
+  }
+  if (extLower === '.md' || extLower === '.markdown') {
+    return { format: 'markdown', note: 'Tệp văn bản Markdown.' };
   }
 
   const lines = headText.split(/\r?\n/).filter((l) => l.trim().length > 0).slice(0, 8);
@@ -684,13 +696,18 @@ export async function inspectSingleFile(
     const { text, encoding } = decodeTextBuffer(head);
     if (encoding !== 'binary') {
       const structured = inferStructuredTextFormat(text, extLower);
-      const looksCode = ['.js', '.ts', '.css', '.py', '.cs', '.cpp', '.h', '.shader', '.cginc', '.hlsl', '.html', '.htm'].includes(extLower);
+      const looksCode = ['.ts', '.css', '.py', '.cs', '.cpp', '.h', '.shader', '.cginc', '.hlsl'].includes(extLower);
+      const isCodeButLocHint =
+        (extLower === '.js' || extLower === '.mjs' || extLower === '.cjs' || extLower === '.html' || extLower === '.htm') &&
+        !/(?:locale|lang|i18n|l10n|strings|dialog|dialogue|story|tw-passagedata|text|translation)/i.test(
+          `${relativePath}\n${text.slice(0, 1024)}`,
+        );
       return {
         ...baseRecord,
         category: 'text',
         format: structured.format,
         encoding,
-        hasTextPotential: !looksCode,
+        hasTextPotential: !looksCode && !isCodeButLocHint,
         signatureNotes: `${structured.note} (Mã hóa: ${encoding})`,
       };
     }

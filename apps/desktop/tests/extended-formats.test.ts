@@ -3,12 +3,21 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { deflateSync } from 'node:zlib';
+import {
+  extractElectronAsarEntry,
+  extractGodotBinaryTranslationStrings,
+  extractGodotGdScriptStrings,
+  extractRenPyRpycStrings,
+  readElectronAsarIndex,
+} from '../electron/services/archive-parsers';
 import { detectTextEncoding } from '../electron/services/file-analyzer';
 import { extractGameText } from '../electron/services/game-extraction';
 import { buildLocalizationPackage } from '../electron/services/game-patcher';
 import {
   extractStructuredUnityLocalizationObjects,
   parseUnityAssetsFile,
+  scanUnityMonoBehaviourStrings,
 } from '../electron/services/unity-assets';
 
 const pad4 = (n: number): number => (n + 3) & ~3;
@@ -287,4 +296,220 @@ test('extractGameText & buildLocalizationPackage support YAML, XLIFF, RESX, .str
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+function buildSyntheticAsar(files: Record<string, Buffer>): Buffer {
+  const manifestFiles: Record<string, { offset: string; size: number }> = {};
+  const chunks: Buffer[] = [];
+  let offset = 0;
+  for (const [name, content] of Object.entries(files)) {
+    manifestFiles[name] = { offset: String(offset), size: content.length };
+    chunks.push(content);
+    offset += content.length;
+  }
+  const jsonBuf = Buffer.from(JSON.stringify({ files: manifestFiles }), 'utf8');
+  const alignedLen = (jsonBuf.length + 3) & ~3;
+  const headerSize = alignedLen + 8;
+  const hdr = Buffer.alloc(16 + alignedLen, 0);
+  hdr.writeUInt32LE(4, 0);
+  hdr.writeUInt32LE(headerSize, 4);
+  hdr.writeUInt32LE(headerSize - 4, 8);
+  hdr.writeUInt32LE(jsonBuf.length, 12);
+  jsonBuf.copy(hdr, 16);
+  return Buffer.concat([hdr, ...chunks]);
+}
+
+test('extractGameText returns explicit missing-directory note for disconnected or nonexistent gamePath', async () => {
+  const missingPath = join(tmpdir(), `hokavh-missing-${Date.now()}`);
+  const result = await extractGameText({
+    gamePath: missingPath,
+    engine: 'Unity',
+    scope: { dialogue: true, uiAndMenu: true, itemsAndSkills: true, systemNotes: true },
+    skipEmptyOrNumeric: true,
+  });
+  assert.equal(result.entries.length, 0);
+  assert.match(result.note ?? '', /không tồn tại/i);
+});
+
+test('extractGameText handles nested LinkNeverDie wrapper folder without skipping Unity *_Data', async () => {
+  const outerDir = await mkdtemp(join(tmpdir(), 'hokavh-lnd-'));
+  try {
+    const innerWrapper = join(outerDir, 'Invokyr.v0.45.2_LinkNeverDie.Com');
+    const dataDir = join(innerWrapper, 'Invokyr_Data');
+    const crackDir = join(innerWrapper, 'Install-Cr');
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(crackDir, { recursive: true });
+
+    const i2Buf = buildI2LanguageSourceObject([
+      { term: 'MENU/START', en: 'Begin Investigation', fr: 'Commencer' },
+      { term: 'NOTE/01', en: 'The ritual chamber is locked.', fr: 'Verrouillé' },
+    ]);
+    const assetsBuf = buildSyntheticUnityAssetsV22([{ pathId: 10n, classId: 114, data: i2Buf }]);
+    await writeFile(join(dataDir, 'resources.assets'), assetsBuf);
+    await writeFile(join(crackDir, 'readme.txt'), 'LinkNeverDie crack instructions should stay skipped', 'utf8');
+
+    const extracted = await extractGameText({
+      gamePath: outerDir,
+      engine: 'Unity',
+      scope: { dialogue: true, uiAndMenu: true, itemsAndSkills: true, systemNotes: true },
+      skipEmptyOrNumeric: true,
+    });
+
+    const sources = extracted.entries.map((e) => e.source);
+    assert.ok(sources.includes('Begin Investigation'));
+    assert.ok(sources.includes('The ritual chamber is locked.'));
+    assert.ok(!sources.some((s) => s.includes('LinkNeverDie crack')));
+  } finally {
+    await rm(outerDir, { recursive: true, force: true });
+  }
+});
+
+test('extractGameText & buildLocalizationPackage handle ASAR, Lua, JS i18n, Twine HTML, and Markdown', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hokavh-scripts-'));
+  try {
+    const resDir = join(dir, 'resources');
+    const locDir = join(dir, 'locales');
+    const projectsDir = join(dir, 'projects');
+    await mkdir(resDir, { recursive: true });
+    await mkdir(locDir, { recursive: true });
+    await mkdir(projectsDir, { recursive: true });
+
+    const asarBuf = buildSyntheticAsar({
+      'locales/en.json': Buffer.from(JSON.stringify({ greeting: 'Welcome aboard' }), 'utf8'),
+    });
+    await writeFile(join(resDir, 'app.asar'), asarBuf);
+    await writeFile(
+      join(locDir, 'strings.lua'),
+      'return {\n  title = "Dragon Quest",\n  ["btn_play"] = "Play Now",\n}\n',
+      'utf8',
+    );
+    await writeFile(join(locDir, 'en.js'), 'export default {\n  hero: "Knight Errant",\n};\n', 'utf8');
+    await writeFile(
+      join(dir, 'story.html'),
+      '<html><body><tw-storydata><tw-passagedata name="Start">You awaken inside an ancient vault.</tw-passagedata></tw-storydata></body></html>',
+      'utf8',
+    );
+    await writeFile(join(locDir, 'codex.md'), '# Lost Archive\n\nLong ago the citadel fell.\n', 'utf8');
+
+    const extracted = await extractGameText({
+      gamePath: dir,
+      engine: 'Khác',
+      scope: { dialogue: true, uiAndMenu: true, itemsAndSkills: true, systemNotes: true },
+      skipEmptyOrNumeric: true,
+    });
+
+    const sources = extracted.entries.map((e) => e.source);
+    assert.ok(sources.includes('Welcome aboard'));
+    assert.ok(sources.includes('Dragon Quest'));
+    assert.ok(sources.includes('Play Now'));
+    assert.ok(sources.includes('Knight Errant'));
+    assert.ok(sources.includes('You awaken inside an ancient vault.'));
+    assert.ok(sources.includes('Lost Archive'));
+    assert.ok(sources.includes('Long ago the citadel fell.'));
+
+    const trans: Record<string, string> = {
+      'Welcome aboard': 'Chào mừng lên tàu',
+      'Dragon Quest': 'Hành Trình Rồng',
+      'Play Now': 'Chơi Ngay',
+      'Knight Errant': 'Hiệp Sĩ Lang Thang',
+      'You awaken inside an ancient vault.': 'Bạn tỉnh dậy trong một hầm cổ.',
+      'Lost Archive': 'Lưu Trữ Thất Lạc',
+      'Long ago the citadel fell.': 'Từ lâu thành cổ đã sụp đổ.',
+    };
+
+    const pkg = await buildLocalizationPackage({
+      projectId: 'p-scripts',
+      projectName: 'Scripts Test',
+      gameName: 'ScriptGame',
+      gamePath: dir,
+      engine: 'Khác',
+      platform: 'Bản rời (DRM-Free)',
+      version: '1.0.0',
+      releaseNotes: 'test',
+      preferSafeMod: true,
+      useDirectXOverlay: false,
+      projectsDir,
+      fontName: 'Segoe UI',
+      entries: extracted.entries.map((e) => ({ ...e, target: trans[e.source] ?? e.source })),
+    });
+
+    assert.match(await readFile(join(pkg.packageDir, 'payload', 'locales', 'strings.lua'), 'utf8'), /Hành Trình Rồng/);
+    assert.match(await readFile(join(pkg.packageDir, 'payload', 'locales', 'en.js'), 'utf8'), /Hiệp Sĩ Lang Thang/);
+    assert.match(await readFile(join(pkg.packageDir, 'payload', 'story.html'), 'utf8'), /Bạn tỉnh dậy trong một hầm cổ\./);
+    assert.match(await readFile(join(pkg.packageDir, 'payload', 'locales', 'codex.md'), 'utf8'), /# Lưu Trữ Thất Lạc/);
+
+    const patchedAsar = join(pkg.packageDir, 'payload', 'resources', 'app.asar');
+    const asarIndex = await readElectronAsarIndex(patchedAsar);
+    const enEntry = asarIndex.find((x) => x.path.endsWith('locales/en.json'));
+    assert.ok(enEntry);
+    const enJson = JSON.parse((await extractElectronAsarEntry(patchedAsar, enEntry)).toString('utf8')) as { greeting: string };
+    assert.equal(enJson.greeting, 'Chào mừng lên tàu');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('RenPy .rpyc pickle extractor and Godot .gd/.translation extractors recover strings', () => {
+  // Minimal Ren'Py RPC2 header + slot1 zlib compressed pickle with SHORT_BINUNICODE string
+  const textBytes = Buffer.from('Speak with the oracle.', 'utf8');
+  const pickle = Buffer.concat([
+    Buffer.from([0x80, 0x02, 0x8c, textBytes.length]),
+    textBytes,
+    Buffer.from([0x2e]),
+  ]);
+  const compressed = deflateSync(pickle);
+  const rpc2Hdr = Buffer.alloc(10 + 12 + 12, 0);
+  rpc2Hdr.write('RENPY RPC2', 0, 'ascii');
+  rpc2Hdr.writeUInt32LE(1, 10);
+  rpc2Hdr.writeUInt32LE(rpc2Hdr.length, 14);
+  rpc2Hdr.writeUInt32LE(compressed.length, 18);
+  const rpycStrings = extractRenPyRpycStrings(Buffer.concat([rpc2Hdr, compressed]));
+  assert.deepEqual(rpycStrings, ['Speak with the oracle.']);
+
+  const gdStrings = extractGodotGdScriptStrings(
+    'label.text = tr("Enter the gate")\nnpc.dialog_text = "Stay alert, traveler."\n',
+  );
+  assert.deepEqual(
+    gdStrings.map((x) => x.source),
+    ['Enter the gate', 'Stay alert, traveler.'],
+  );
+
+  // Minimal Godot RSRC binary buffer containing a 4-byte length-prefixed UTF-8 string
+  const rsrcText = Buffer.from('Forge of Stars\0', 'utf8');
+  const rsrcRec = Buffer.alloc(20 + 4 + rsrcText.length, 0);
+  rsrcRec.write('RSRC', 0, 'ascii');
+  rsrcRec.writeInt32LE(rsrcText.length, 20);
+  rsrcText.copy(rsrcRec, 24);
+  assert.deepEqual(extractGodotBinaryTranslationStrings(rsrcRec), ['Forge of Stars']);
+});
+
+test('scanUnityMonoBehaviourStrings filters internal Unity engine scripts such as InputActionAsset', () => {
+  const hdr1 = Buffer.alloc(28, 0);
+  hdr1.writeBigInt64LE(101n, 20); // m_Script.m_PathID = 101
+  const inputScriptBuf = Buffer.concat([
+    hdr1,
+    encodeUnityStr('PlayerInputActions'),
+    encodeUnityStr('Navigate Around UI'),
+  ]);
+  const hdr2 = Buffer.alloc(28, 0);
+  hdr2.writeBigInt64LE(102n, 20); // m_Script.m_PathID = 102
+  const uiDialogBuf = Buffer.concat([
+    hdr2,
+    encodeUnityStr('IntroDialog'),
+    encodeUnityStr('Press E to inspect the altar.'),
+  ]);
+  const assetsBuf = buildSyntheticUnityAssetsV22([
+    { pathId: 1n, classId: 114, data: inputScriptBuf },
+    { pathId: 2n, classId: 114, data: uiDialogBuf },
+  ]);
+  const parsed = parseUnityAssetsFile(assetsBuf);
+  assert.ok(parsed);
+  const scriptMap = new Map<string, string>([
+    ['101', 'InputActionAsset'],
+    ['102', 'IntroDialogueBehaviour'],
+  ]);
+  const found = scanUnityMonoBehaviourStrings(assetsBuf, parsed, scriptMap);
+  const texts = found.map((f) => f.text);
+  assert.ok(!texts.includes('Navigate Around UI'));
+  assert.ok(texts.includes('Press E to inspect the altar.'));
 });

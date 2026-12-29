@@ -2,11 +2,16 @@ import { randomUUID } from 'node:crypto';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { basename, extname, join, relative } from 'node:path';
 import {
+  extractElectronAsarEntry,
+  extractGodotBinaryTranslationStrings,
+  extractGodotGdScriptStrings,
   extractGodotPckEntry,
   extractGodotSceneStrings,
   extractRenPyRpaEntry,
+  extractRenPyRpycStrings,
   extractSubtitleEntries,
   extractUnityFsSerializedBlobsFromFile,
+  readElectronAsarIndex,
   readGodotPckIndex,
   readRenPyRpaIndex,
 } from './archive-parsers';
@@ -153,6 +158,9 @@ const SKIP_DIRS = new Set([
   'steam_settings',
   'goldberg',
   'gse',
+  'linkneverdie.com-gse',
+  'install-cr',
+  'install-cr2',
   '_commonredist',
   'commonredist',
   'redist',
@@ -161,14 +169,13 @@ const SKIP_DIRS = new Set([
   'saved',
   'crashreportclient',
   'crashreports',
-  'linkneverdie',
-  'crack',
 ]);
 
 function isSkippedDirName(dirName: string): boolean {
   const lower = dirName.toLowerCase();
   if (SKIP_DIRS.has(lower)) return true;
-  if (/(?:^|[._-])gse$|^gse[._-]|goldberg|linkneverdie/i.test(lower)) return true;
+  // Chỉ bỏ qua thư mục giả lập Steam/GSE (vd: LinkNeverDie.Com-GSE), tuyệt đối không bỏ qua thư mục game chính có tag repack
+  if (/(?:^|[._-])gse$|^gse[._-]|^goldberg(?:[._-]|$)/i.test(lower)) return true;
   return false;
 }
 
@@ -345,14 +352,17 @@ async function extractRenPy(
   }
 
   const files = await collectFiles(gameDir, ['.rpy'], 8);
+  const rpycFiles = await collectFiles(gameDir, ['.rpyc', '.rpymc'], 8);
   const rpaFiles = await collectFiles(gameDir, ['.rpa'], 4);
   const entries: ExtractedTextItem[] = [];
   const scannedFiles: string[] = [];
   const fileReports: ExtractionFileReport[] = [];
+  const extractedRpyBaseNames = new Set<string>();
 
   for (const filePath of files) {
     if (signal?.aborted) break;
     const rel = relative(gamePath, filePath).replace(/\\/g, '/');
+    extractedRpyBaseNames.add(rel.replace(/\.rpy$/i, '').toLowerCase());
     try {
       const info = await stat(filePath);
       if (info.size > MAX_SINGLE_FILE_BYTES) {
@@ -380,22 +390,88 @@ async function extractRenPy(
     }
   }
 
+  // Trích xuất tệp biên dịch .rpyc rời nếu không có .rpy nguồn tương ứng
+  for (const rpycPath of rpycFiles) {
+    if (signal?.aborted) break;
+    const rel = relative(gamePath, rpycPath).replace(/\\/g, '/');
+    const baseKey = rel.replace(/\.rpym?c$/i, '').toLowerCase();
+    if (extractedRpyBaseNames.has(baseKey)) continue;
+    try {
+      const info = await stat(rpycPath);
+      if (info.size === 0 || info.size > MAX_SINGLE_FILE_BYTES) continue;
+      const buf = await readFile(rpycPath);
+      const strings = extractRenPyRpycStrings(buf);
+      let count = 0;
+      for (let i = 0; i < strings.length; i += 1) {
+        const text = strings[i]!;
+        if (shouldKeepText(text, skipEmptyOrNumeric)) {
+          entries.push({
+            id: randomUUID(),
+            file: rel,
+            context: `RPYC[${i}]`,
+            source: text,
+          });
+          count += 1;
+        }
+      }
+      if (count > 0) scannedFiles.push(rel);
+      fileReports.push({
+        file: rel,
+        format: 'rpyc',
+        status: count > 0 ? 'ok' : 'skipped',
+        extractedCount: count,
+      });
+    } catch (err) {
+      fileReports.push({
+        file: rel,
+        format: 'rpyc',
+        status: 'error',
+        extractedCount: 0,
+        message: err instanceof Error ? err.message : 'Lỗi đọc tệp .rpyc.',
+      });
+    }
+  }
+
   // Quét tiếp bên trong các gói lưu trữ .rpa (RPA-2.0 / RPA-3.0 / RPA-3.2)
   for (const rpaPath of rpaFiles) {
     if (signal?.aborted) break;
     const relRpa = relative(gamePath, rpaPath).replace(/\\/g, '/');
     try {
       const rpaEntries = await readRenPyRpaIndex(rpaPath);
+      const rpaBaseSet = new Set(
+        rpaEntries
+          .filter((e) => /\.rpym?$/i.test(e.path))
+          .map((e) => e.path.replace(/\.rpym?$/i, '').toLowerCase()),
+      );
       let rpaCount = 0;
       for (const item of rpaEntries) {
         if (signal?.aborted) break;
         const lowerInner = item.path.toLowerCase();
-        if (!lowerInner.endsWith('.rpy') && !lowerInner.endsWith('.rpym')) continue;
+        const isRawRpy = lowerInner.endsWith('.rpy') || lowerInner.endsWith('.rpym');
+        const isRpyc = lowerInner.endsWith('.rpyc') || lowerInner.endsWith('.rpymc');
+        if (!isRawRpy && !isRpyc) continue;
+        if (isRpyc && rpaBaseSet.has(lowerInner.replace(/\.rpym?c$/i, ''))) continue;
         if (item.length <= 0 || item.length > MAX_SINGLE_FILE_BYTES) continue;
         const buf = await extractRenPyRpaEntry(rpaPath, item);
-        const { text } = decodeTextBuffer(buf, encodingOverride);
         const label = `${relRpa}::${item.path}`;
-        const count = parseRenPyContent(label, text, scope, skipEmptyOrNumeric, entries);
+        let count = 0;
+        if (isRawRpy) {
+          const { text } = decodeTextBuffer(buf, encodingOverride);
+          count = parseRenPyContent(label, text, scope, skipEmptyOrNumeric, entries);
+        } else {
+          const strings = extractRenPyRpycStrings(buf);
+          for (let i = 0; i < strings.length; i += 1) {
+            if (shouldKeepText(strings[i]!, skipEmptyOrNumeric)) {
+              entries.push({
+                id: randomUUID(),
+                file: label,
+                context: `RPYC[${i}]`,
+                source: strings[i]!,
+              });
+              count += 1;
+            }
+          }
+        }
         if (count > 0) {
           scannedFiles.push(label);
           rpaCount += count;
@@ -426,8 +502,8 @@ async function extractRenPy(
     cancelled: Boolean(signal?.aborted),
     note:
       entries.length > 0
-        ? `Đã trích xuất toàn bộ ${entries.length} chuỗi từ ${scannedFiles.length} tệp .rpy / .rpa (không giới hạn).`
-        : 'Không tìm thấy chuỗi .rpy thô hoặc bên trong .rpa (game có thể chỉ còn mã biên dịch .rpyc).',
+        ? `Đã trích xuất toàn bộ ${entries.length} chuỗi từ ${scannedFiles.length} tệp .rpy / .rpyc / .rpa (không giới hạn).`
+        : 'Không tìm thấy chuỗi .rpy, .rpyc hoặc bên trong gói .rpa.',
   };
 }
 
@@ -872,10 +948,10 @@ async function extractGodotGame(
   const scannedFiles: string[] = [];
   const fileReports: ExtractionFileReport[] = [];
 
-  // 1. Quét file rời trên đĩa (.tscn, .tres, .po, .csv, .tsv, .json, phụ đề)
+  // 1. Quét file rời trên đĩa (.tscn, .tres, .gd, .translation, .po, .csv, .tsv, .json, .yaml, phụ đề)
   const looseFiles = await collectFiles(
     gamePath,
-    ['.tscn', '.tres', '.po', '.csv', '.tsv', '.json', '.srt', '.vtt', '.ass'],
+    ['.tscn', '.tres', '.gd', '.translation', '.po', '.pot', '.csv', '.tsv', '.json', '.yaml', '.yml', '.srt', '.vtt', '.ass'],
     8,
   );
   for (const filePath of looseFiles) {
@@ -883,7 +959,9 @@ async function extractGodotGame(
     const rel = relative(gamePath, filePath).replace(/\\/g, '/');
     const lower = rel.toLowerCase();
     const isSceneOrRes = lower.endsWith('.tscn') || lower.endsWith('.tres');
-    if (!isSceneOrRes && !isLocalizationCandidateFile(rel)) continue;
+    const isGd = lower.endsWith('.gd');
+    const isBinTrans = lower.endsWith('.translation');
+    if (!isSceneOrRes && !isGd && !isBinTrans && !isLocalizationCandidateFile(rel)) continue;
 
     try {
       const info = await stat(filePath);
@@ -897,11 +975,47 @@ async function extractGodotGame(
         });
         continue;
       }
-      const decoded = await readTextFileWithEncoding(filePath, parserConfig?.encodingOverride);
       const before = entries.length;
+      if (isBinTrans) {
+        const binBuf = await readFile(filePath);
+        const binStrings = extractGodotBinaryTranslationStrings(binBuf);
+        binStrings.forEach((txt, idx) => {
+          if (shouldKeepText(txt, skipEmptyOrNumeric)) {
+            entries.push({
+              id: randomUUID(),
+              file: rel,
+              context: `Godot Translation [${idx}]`,
+              source: txt,
+            });
+          }
+        });
+        const added = entries.length - before;
+        if (added > 0) scannedFiles.push(rel);
+        fileReports.push({
+          file: rel,
+          format: 'Godot Translation (RSRC)',
+          status: added > 0 ? 'ok' : 'skipped',
+          extractedCount: added,
+        });
+        continue;
+      }
+
+      const decoded = await readTextFileWithEncoding(filePath, parserConfig?.encodingOverride);
       if (isSceneOrRes) {
         const sceneItems = extractGodotSceneStrings(decoded.text);
         for (const item of sceneItems) {
+          if (shouldKeepText(item.source, skipEmptyOrNumeric)) {
+            entries.push({
+              id: randomUUID(),
+              file: rel,
+              context: item.context,
+              source: item.source,
+            });
+          }
+        }
+      } else if (isGd) {
+        const gdItems = extractGodotGdScriptStrings(decoded.text);
+        for (const item of gdItems) {
           if (shouldKeepText(item.source, skipEmptyOrNumeric)) {
             entries.push({
               id: randomUUID(),
@@ -953,9 +1067,11 @@ async function extractGodotGame(
 
       const candidateEntries = pckEntries.filter((e) => {
         const lower = e.path.toLowerCase();
-        if (lower.endsWith('.tscn') || lower.endsWith('.tres')) return true;
-        if (/\.(po|csv|tsv|json|srt|vtt|ass)$/i.test(lower)) {
-          return isLocalizationCandidateFile(e.path);
+        if (lower.endsWith('.tscn') || lower.endsWith('.tres') || lower.endsWith('.gd') || lower.endsWith('.translation')) {
+          return true;
+        }
+        if (/\.(po|pot|csv|tsv|json|yaml|yml|xml|ini|txt|srt|vtt|ass)$/i.test(lower)) {
+          return !isExcludedTextFile(lower, basename(lower));
         }
         return false;
       });
@@ -966,11 +1082,44 @@ async function extractGodotGame(
         const label = `${pckRel}::${entry.path}`;
         try {
           const buf = await extractGodotPckEntry(pckPath, entry);
-          const decoded = decodeTextBuffer(buf, parserConfig?.encodingOverride);
           const before = entries.length;
           const lower = entry.path.toLowerCase();
+          if (lower.endsWith('.translation')) {
+            const binStrings = extractGodotBinaryTranslationStrings(buf);
+            binStrings.forEach((txt, idx) => {
+              if (shouldKeepText(txt, skipEmptyOrNumeric)) {
+                entries.push({
+                  id: randomUUID(),
+                  file: label,
+                  context: `Godot Translation [${idx}]`,
+                  source: txt,
+                });
+              }
+            });
+            const added = entries.length - before;
+            if (added > 0) scannedFiles.push(label);
+            fileReports.push({
+              file: label,
+              format: 'Godot PCK (RSRC Translation)',
+              status: added > 0 ? 'ok' : 'skipped',
+              extractedCount: added,
+            });
+            continue;
+          }
+          const decoded = decodeTextBuffer(buf, parserConfig?.encodingOverride);
           if (lower.endsWith('.tscn') || lower.endsWith('.tres')) {
             for (const item of extractGodotSceneStrings(decoded.text)) {
+              if (shouldKeepText(item.source, skipEmptyOrNumeric)) {
+                entries.push({
+                  id: randomUUID(),
+                  file: label,
+                  context: item.context,
+                  source: item.source,
+                });
+              }
+            }
+          } else if (lower.endsWith('.gd')) {
+            for (const item of extractGodotGdScriptStrings(decoded.text)) {
               if (shouldKeepText(item.source, skipEmptyOrNumeric)) {
                 entries.push({
                   id: randomUUID(),
@@ -1130,6 +1279,7 @@ const EXCLUDED_JSON_FILENAMES = new Set([
   'package.json',
   'package-lock.json',
   'tsconfig.json',
+  'jsconfig.json',
   'hokapack-manifest.json',
   'hokavh_overlay.json',
   'hokavh_vi_localization.json',
@@ -1140,6 +1290,13 @@ const EXCLUDED_JSON_FILENAMES = new Set([
   'soundbanksinfo.json',
   'plugininfo.json',
   'catalog.json',
+  'unlocker.json',
+  'branches.json',
+  'manifest.json',
+  'project.json',
+  'build.json',
+  'achievements.json',
+  'stats.json',
 ]);
 
 const TECHNICAL_JSON_KEYS = new Set([
@@ -1242,6 +1399,9 @@ function isExcludedTextFile(lowerRel: string, fileLower: string): boolean {
     fileLower.endsWith('-ofl.txt') ||
     fileLower === 'steamworks.net.txt' ||
     fileLower === 'supported_languages.txt' ||
+    fileLower === 'depots.txt' ||
+    fileLower === 'swconfig.ini' ||
+    /^configs?\..*\.ini$/i.test(fileLower) ||
     fileLower === 'boot.config' ||
     (fileLower === 'settings.ini' && /_data\/settings\.ini$/i.test(normalizedRel)) ||
     /^huongdan(?:[._-].*)?\.txt$/i.test(fileLower) ||
@@ -1752,6 +1912,110 @@ function extractEntriesFromTextContent(
         extractedFromFile = true;
       }
     });
+  } else if (lower.endsWith('.lua') || detectedFormat === 'lua') {
+    // Bảng dữ liệu / bản địa hóa Lua (LÖVE2D, Factorio, Don't Starve, custom engines)
+    const lines = content.split(/\r?\n/);
+    lines.forEach((rawLine, idx) => {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith('--')) return;
+      const kv =
+        trimmed.match(/^(?:\[\s*["']([^"']+)["']\s*\]|([A-Za-z0-9_.-]+))\s*=\s*"((?:\\.|[^"\\])+)"/) ??
+        trimmed.match(/^(?:\[\s*["']([^"']+)["']\s*\]|([A-Za-z0-9_.-]+))\s*=\s*'((?:\\.|[^'\\])+)'/) ??
+        trimmed.match(/^(?:\[\s*["']([^"']+)["']\s*\]|([A-Za-z0-9_.-]+))\s*=\s*\[\[([\s\S]+?)\]\]/);
+      if (kv?.[3]) {
+        const key = (kv[1] ?? kv[2] ?? '').toLowerCase();
+        if (TECHNICAL_JSON_KEYS.has(key) && !kv[3].includes(' ')) return;
+        const val = unescapeQuotedString(kv[3]);
+        if (shouldKeepText(val, skipEmptyOrNumeric)) {
+          entries.push({
+            id: randomUUID(),
+            file: relLabel,
+            context: `LUA[${idx}]`,
+            source: val,
+          });
+          extractedFromFile = true;
+        }
+        return;
+      }
+      // Chuỗi đứng độc lập trong mảng Lua: "Hello traveler",
+      const arrItem = trimmed.match(/^"((?:\\.|[^"\\]){3,1000})"\s*,?$/);
+      if (arrItem?.[1]) {
+        const val = unescapeQuotedString(arrItem[1]);
+        if (shouldKeepText(val, skipEmptyOrNumeric) && val.includes(' ')) {
+          entries.push({
+            id: randomUUID(),
+            file: relLabel,
+            context: `LUA_ARR[${idx}]`,
+            source: val,
+          });
+          extractedFromFile = true;
+        }
+      }
+    });
+  } else if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) {
+    // Tệp ngôn ngữ JavaScript (locales/en.js, tyrano/lang.js, i18n/en.mjs...)
+    const lines = content.split(/\r?\n/);
+    lines.forEach((rawLine, idx) => {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*')) return;
+      const kv =
+        trimmed.match(/^(?:["']([^"']+)["']|([A-Za-z0-9_$-]+))\s*:\s*"((?:\\.|[^"\\])+)"\s*,?$/) ??
+        trimmed.match(/^(?:["']([^"']+)["']|([A-Za-z0-9_$-]+))\s*:\s*'((?:\\.|[^'\\])+)'\s*,?$/);
+      if (kv?.[3]) {
+        const key = (kv[1] ?? kv[2] ?? '').toLowerCase();
+        if (TECHNICAL_JSON_KEYS.has(key) && !kv[3].includes(' ')) return;
+        const val = unescapeQuotedString(kv[3]);
+        if (shouldKeepText(val, skipEmptyOrNumeric)) {
+          entries.push({
+            id: randomUUID(),
+            file: relLabel,
+            context: `JS[${idx}]`,
+            source: val,
+          });
+          extractedFromFile = true;
+        }
+      }
+    });
+  } else if (lower.endsWith('.html') || lower.endsWith('.htm') || detectedFormat === 'html') {
+    // Twine / SugarCube / Harlowe / HTML5 Visual Novel
+    let twIdx = 0;
+    for (const m of content.matchAll(/<tw-passagedata\b[^>]*>([\s\S]*?)<\/tw-passagedata>/gi)) {
+      const rawPassage = decodeXmlEntities((m[1] ?? '').trim());
+      for (const line of rawPassage.split(/\r?\n/)) {
+        const clean = line.trim();
+        if (!clean || (clean.startsWith('<<') && clean.endsWith('>>'))) continue;
+        if (shouldKeepText(clean, skipEmptyOrNumeric)) {
+          entries.push({
+            id: randomUUID(),
+            file: relLabel,
+            context: `TWINE[${twIdx}]`,
+            source: clean,
+          });
+          extractedFromFile = true;
+        }
+        twIdx += 1;
+      }
+    }
+    if (!extractedFromFile) {
+      const stripped = content
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+        .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '');
+      extractedFromFile = extractXmlEntries(stripped, relLabel, skipEmptyOrNumeric, entries);
+    }
+  } else if (lower.endsWith('.md') || lower.endsWith('.markdown') || detectedFormat === 'markdown') {
+    const blocks = content.split(/\r?\n\r?\n+/);
+    blocks.forEach((blk, idx) => {
+      const trimmed = blk.replace(/^#+\s+/, '').trim();
+      if (trimmed.includes(' ') && shouldKeepText(trimmed, skipEmptyOrNumeric)) {
+        entries.push({
+          id: randomUUID(),
+          file: relLabel,
+          context: `MD[${idx}]`,
+          source: trimmed,
+        });
+        extractedFromFile = true;
+      }
+    });
   } else if (lower.endsWith('.yaml') || lower.endsWith('.yml') || detectedFormat === 'yaml') {
     extractedFromFile = extractYamlEntries(content, relLabel, skipEmptyOrNumeric, entries);
   } else if (
@@ -1946,6 +2210,9 @@ const STRUCTURED_TEXT_FORMATS = new Set<DetectedDataFormat>([
   'vdf',
   'toml',
   'arb',
+  'lua',
+  'html',
+  'markdown',
   'tscn',
   'srt',
   'vtt',
@@ -2012,6 +2279,14 @@ async function extractGenericTextFiles(
     '.yml',
     '.toml',
     '.vdf',
+    '.lua',
+    '.html',
+    '.htm',
+    '.md',
+    '.markdown',
+    '.js',
+    '.mjs',
+    '.cjs',
     '.loc',
     '.lng',
     '.lang',
@@ -2047,46 +2322,36 @@ async function extractGenericTextFiles(
     const lowerRel = rel.toLowerCase();
     processedRelPaths.add(lowerRel);
 
+    if (isExcludedTextFile(lowerRel, basename(lowerRel))) {
+      fileReports.push({
+        file: rel,
+        format: detectedFormat || extname(lowerRel) || 'text',
+        status: 'skipped',
+        extractedCount: 0,
+        message: 'Tệp giấy phép / thông tin hệ thống (bỏ qua)',
+      });
+      return;
+    }
+
     const isCustomExt = normalizedCustomExts.some((ext) => lowerRel.endsWith(ext));
-    const isSubOrKs =
-      /\.(srt|vtt|ass|ks|tscn|tres)$/i.test(lowerRel) ||
-      detectedFormat === 'srt' ||
-      detectedFormat === 'vtt' ||
-      detectedFormat === 'ass' ||
-      detectedFormat === 'tscn';
+    const isJsCode = /\.(js|mjs|cjs)$/i.test(lowerRel);
+    const isHtml = /\.(html|htm)$/i.test(lowerRel);
+    const isLocHint = isLocalizationCandidateFile(rel);
+
+    // JS/HTML chỉ quét khi đường dẫn gợi ý bản địa hóa hoặc sẽ kiểm tra nội dung Twine bên dưới
+    if (isJsCode && !isCustomExt && !isLocHint) {
+      return;
+    }
+
+    const isGeneralTextExt =
+      /\.(po|pot|json|arb|csv|tsv|ini|cfg|xml|xliff|xlf|resx|strings|properties|yaml|yml|toml|vdf|lua|md|markdown|loc|lng|lang|str|msg|txt|srt|vtt|ass|ssa|ks|tscn|tres)$/i.test(
+        lowerRel,
+      );
     const isStructuredLoc =
       detectedFormat !== undefined &&
-      STRUCTURED_TEXT_FORMATS.has(detectedFormat) &&
-      !isExcludedTextFile(lowerRel, basename(lowerRel));
+      (STRUCTURED_TEXT_FORMATS.has(detectedFormat) || detectedFormat === 'plain-text');
 
-    if (
-      !isCustomExt &&
-      !isSubOrKs &&
-      !isLocalizationCandidateFile(rel) &&
-      !(
-        isStructuredLoc &&
-        (detectedFormat === 'po' ||
-          detectedFormat === 'pot' ||
-          detectedFormat === 'csv' ||
-          detectedFormat === 'tsv' ||
-          detectedFormat === 'xliff' ||
-          detectedFormat === 'resx' ||
-          detectedFormat === 'strings' ||
-          detectedFormat === 'vdf' ||
-          detectedFormat === 'arb' ||
-          detectedFormat === 'yaml' ||
-          detectedFormat === 'properties')
-      )
-    ) {
-      if (isExcludedTextFile(lowerRel, basename(lowerRel))) {
-        fileReports.push({
-          file: rel,
-          format: detectedFormat || extname(lowerRel) || 'text',
-          status: 'skipped',
-          extractedCount: 0,
-          message: 'Tệp giấy phép / thông tin hệ thống (bỏ qua)',
-        });
-      }
+    if (!isCustomExt && !isGeneralTextExt && !isHtml && !isLocHint && !isStructuredLoc) {
       return;
     }
 
@@ -2103,6 +2368,9 @@ async function extractGenericTextFiles(
         return;
       }
       const decoded = await readTextFileWithEncoding(filePath, parserConfig?.encodingOverride);
+      if (isHtml && !isCustomExt && !isLocHint && !/<tw-passagedata\b/i.test(decoded.text)) {
+        return;
+      }
       const before = entries.length;
       if (
         extractEntriesFromTextContent(
@@ -2180,7 +2448,11 @@ async function extractGenericTextFiles(
       if (signal?.aborted) break;
       const lowerRel = candidate.relativePath.toLowerCase();
       if (processedRelPaths.has(lowerRel)) continue;
-      if (!STRUCTURED_TEXT_FORMATS.has(candidate.format) && !isLocalizationCandidateFile(candidate.relativePath)) {
+      if (
+        !STRUCTURED_TEXT_FORMATS.has(candidate.format) &&
+        candidate.format !== 'plain-text' &&
+        !isLocalizationCandidateFile(candidate.relativePath)
+      ) {
         continue;
       }
       await processLooseTextFile(candidate.fullPath, candidate.relativePath, candidate.format);
@@ -2217,8 +2489,8 @@ async function extractGenericTextFiles(
           ) {
             return false;
           }
-          const extOk = /\.(po|json|csv|tsv|ini|cfg|xml|txt|srt|vtt|ass|ks)$/i.test(innerLower);
-          return extOk && (isLocalizationCandidateFile(innerName) || /\.(srt|vtt|ass|ks)$/i.test(innerLower));
+          const extOk = /\.(po|pot|json|arb|csv|tsv|ini|cfg|xml|xliff|xlf|resx|strings|properties|yaml|yml|toml|vdf|lua|html|htm|md|txt|srt|vtt|ass|ks)$/i.test(innerLower);
+          return extOk && !isExcludedTextFile(innerLower, basename(innerLower)) && (isLocalizationCandidateFile(innerName) || /\.(po|pot|csv|tsv|xliff|xlf|resx|strings|yaml|yml|srt|vtt|ass|ks)$/i.test(innerLower));
         },
         16 * 1024 * 1024,
       );
@@ -2280,6 +2552,85 @@ async function extractGenericTextFiles(
     fileReports.push({
       file: gamePath,
       format: 'ZIP/NW/LOVE Archive',
+      status: 'error',
+      extractedCount: 0,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  // Quét thêm bên trong gói Electron ASAR (resources/app.asar)
+  try {
+    const collectedAsars = await collectFiles(gamePath, ['.asar'], 4);
+    const asarMap = new Map<string, string>();
+    for (const p of collectedAsars) {
+      asarMap.set(relative(gamePath, p).replace(/\\/g, '/').toLowerCase(), p);
+    }
+    for (const arch of analysis?.archives ?? []) {
+      if (arch.format === 'asar') {
+        asarMap.set(arch.relativePath.toLowerCase(), arch.fullPath);
+      }
+    }
+
+    for (const asarPath of asarMap.values()) {
+      if (signal?.aborted) break;
+      const asarRel = relative(gamePath, asarPath).replace(/\\/g, '/');
+      const asarEntries = await readElectronAsarIndex(asarPath);
+      const matchedEntries = asarEntries.filter((e) => {
+        const lowerInner = e.path.toLowerCase();
+        if (lowerInner.startsWith('node_modules/') || isExcludedTextFile(lowerInner, basename(lowerInner))) {
+          return false;
+        }
+        if (/\.(js|mjs|cjs)$/i.test(lowerInner)) {
+          return isLocalizationCandidateFile(lowerInner);
+        }
+        return /\.(po|pot|json|arb|csv|tsv|ini|cfg|xml|xliff|xlf|resx|strings|properties|yaml|yml|toml|vdf|lua|html|htm|md|markdown|txt|srt|vtt|ass|ks)$/i.test(
+          lowerInner,
+        );
+      });
+      const filteredAsarEntries = filterEnglishSiblingPaths(matchedEntries, (e) => e.path);
+
+      for (const item of filteredAsarEntries) {
+        if (signal?.aborted) break;
+        if (item.size <= 0 || item.size > MAX_SINGLE_FILE_BYTES) continue;
+        const label = `${asarRel}::${item.path}`;
+        try {
+          const buf = await extractElectronAsarEntry(asarPath, item);
+          const decoded = decodeTextBuffer(buf, parserConfig?.encodingOverride);
+          const before = entries.length;
+          if (
+            extractEntriesFromTextContent(
+              label,
+              decoded.text,
+              skipEmptyOrNumeric,
+              entries,
+              undefined,
+              parserConfig,
+            )
+          ) {
+            scannedFiles.push(label);
+          }
+          const added = entries.length - before;
+          fileReports.push({
+            file: label,
+            format: `ASAR (${decoded.encoding})`,
+            status: added > 0 ? 'ok' : 'skipped',
+            extractedCount: added,
+          });
+        } catch (err) {
+          fileReports.push({
+            file: label,
+            format: 'ASAR',
+            status: 'error',
+            extractedCount: 0,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+  } catch (err) {
+    fileReports.push({
+      file: gamePath,
+      format: 'Electron ASAR',
       status: 'error',
       extractedCount: 0,
       message: err instanceof Error ? err.message : String(err),
@@ -2599,7 +2950,7 @@ async function extractUnityBinaryAssets(
     const nestedDataDirs = await findNestedDirectories(
       gamePath,
       (dirName) => dirName.endsWith('_Data'),
-      2,
+      3,
     );
     for (const dataDir of nestedDataDirs) {
       candidateDataDirs.push(dataDir);
@@ -2640,17 +2991,17 @@ async function extractUnityBinaryAssets(
       }
     }
 
-    // Quét thêm gói Addressables Localization (.bundle) trong StreamingAssets/aa
-    const aaDir = join(dataDir, 'StreamingAssets', 'aa');
-    if (await isDirectoryPath(aaDir)) {
-      const aaBundles = await collectFiles(aaDir, ['.bundle'], 3);
-      if (aaBundles.length > 0) {
+    // Quét thêm gói Addressables / AssetBundles (.bundle / .unity3d) trong toàn bộ StreamingAssets
+    const streamingDir = join(dataDir, 'StreamingAssets');
+    if (await isDirectoryPath(streamingDir)) {
+      const saBundles = await collectFiles(streamingDir, ['.bundle', '.unity3d'], 5);
+      if (saBundles.length > 0) {
         hasUnityFsBundle = true;
-        const locGroup = aaBundles.filter((b) => /localization/i.test(basename(b)));
+        const locGroup = saBundles.filter((b) => /localization/i.test(basename(b)));
         const hasEnLocBundle = locGroup.some((b) =>
           /(?:^|[_-])(?:english|en|en-us|en_us)(?:[_.-]|$)/i.test(basename(b)),
         );
-        for (const b of aaBundles) {
+        for (const b of saBundles) {
           const base = basename(b).toLowerCase();
           if (
             hasEnLocBundle &&
@@ -2672,6 +3023,7 @@ async function extractUnityBinaryAssets(
   const handledMonoIdsByAsset = new Map<string, Set<string>>();
   const monoScanPaths: Array<{ assetFilePath: string; relAsset: string }> = [];
   const monoScanBuffers: Array<{ buf: Buffer; relAsset: string; forceMono: boolean }> = [];
+  let hasStrongStructured = false;
   const processSerializedAssetBuffer = (
     buf: Buffer,
     relAsset: string,
@@ -2721,6 +3073,7 @@ async function extractUnityBinaryAssets(
           source: m.text,
         });
         foundStructuredLocalization = true;
+        hasStrongStructured = true;
       }
     }
 
@@ -2801,6 +3154,7 @@ async function extractUnityBinaryAssets(
             );
             if (entries.length > before) {
               foundStructuredLocalization = true;
+              hasStrongStructured = true;
             }
             // Luôn bỏ qua bước đọc văn bản thuần nếu tệp đã là JSON hợp lệ (ví dụ file animation/số liệu)
             continue;
@@ -2813,6 +3167,7 @@ async function extractUnityBinaryAssets(
           const beforeXml = entries.length;
           if (extractXmlEntries(ta.scriptText, fileLabel, skipEmptyOrNumeric, entries) && entries.length > beforeXml) {
             foundStructuredLocalization = true;
+            hasStrongStructured = true;
             continue;
           }
         }
@@ -2824,6 +3179,7 @@ async function extractUnityBinaryAssets(
         ) {
           if (entries.length > beforeTsv) {
             foundStructuredLocalization = true;
+            if (entries.length - beforeTsv >= 12) hasStrongStructured = true;
             continue;
           }
         }
@@ -2835,6 +3191,7 @@ async function extractUnityBinaryAssets(
         ) {
           if (entries.length > beforeSsv) {
             foundStructuredLocalization = true;
+            if (entries.length - beforeSsv >= 12) hasStrongStructured = true;
             continue;
           }
         }
@@ -2843,11 +3200,12 @@ async function extractUnityBinaryAssets(
         if (extractDelimitedTable(ta.scriptText, ',', 'CSV', fileLabel, skipEmptyOrNumeric, entries)) {
           if (entries.length > beforeDelimited) {
             foundStructuredLocalization = true;
+            if (entries.length - beforeDelimited >= 12) hasStrongStructured = true;
             continue;
           }
         }
 
-        // Văn bản thuần / Markdown nhiều đoạn (như IntroSlides, PlayerContract...)
+        // Văn bản thuần / YAML / Key-Value / LINE nhiều đoạn (như IntroSlides, PlayerContract...)
         // Nếu có biến thể hậu tố ngôn ngữ (.french, .german...) thì chỉ lấy bản gốc để tránh trùng lặp
         const dotMatch = ta.name.match(NON_ENGLISH_ASSET_SUFFIX_RE);
         if (dotMatch) {
@@ -2876,6 +3234,28 @@ async function extractUnityBinaryAssets(
             addedTxt = true;
           }
         });
+        if (!addedTxt && !nameLower.includes('license') && !nameLower.includes('credits')) {
+          const beforeFallback = entries.length;
+          if (
+            extractEntriesFromTextContent(
+              `${fileLabel}.txt`,
+              ta.scriptText,
+              skipEmptyOrNumeric,
+              entries,
+              undefined,
+              parserConfig,
+            )
+          ) {
+            for (let ei = beforeFallback; ei < entries.length; ei += 1) {
+              const e = entries[ei]!;
+              e.file = e.context.startsWith('LINE[') || e.context.startsWith('TXT[')
+                ? `${relAsset}::txt:${ta.name}`
+                : fileLabel;
+            }
+            addedTxt = entries.length > beforeFallback;
+            if (entries.length - beforeFallback >= 12) hasStrongStructured = true;
+          }
+        }
         if (addedTxt) {
           foundStructuredLocalization = true;
         }
@@ -2903,6 +3283,7 @@ async function extractUnityBinaryAssets(
               source: po.idText,
             });
             foundStructuredLocalization = true;
+            hasStrongStructured = true;
           }
         }
       }
@@ -3001,7 +3382,7 @@ async function extractUnityBinaryAssets(
           format: 'UnityFS Bundle',
           status: 'skipped',
           extractedCount: 0,
-          message: 'Bundle chỉ chứa tài nguyên media hoặc dùng nén LZMA',
+          message: 'Bundle chỉ chứa tài nguyên media hoặc không có SerializedFile giải nén được',
         });
         continue;
       }
@@ -3024,10 +3405,14 @@ async function extractUnityBinaryAssets(
     }
   }
 
-  if (allowMonoFallback && (entries.length === 0 || monoScanBuffers.some((b) => b.forceMono)) && !signal?.aborted) {
+  if (
+    allowMonoFallback &&
+    (!hasStrongStructured || monoScanBuffers.some((b) => b.forceMono)) &&
+    !signal?.aborted
+  ) {
     for (const item of monoScanBuffers) {
       if (signal?.aborted) break;
-      if (!item.forceMono && entries.length > 0) continue;
+      if (!item.forceMono && hasStrongStructured) continue;
       try {
         const parsed = parseUnityAssetsFile(item.buf);
         if (!parsed) continue;
@@ -3060,7 +3445,7 @@ async function extractUnityBinaryAssets(
       }
     }
 
-    if (entries.length === 0 && monoScanPaths.length > 0) {
+    if (!hasStrongStructured && monoScanPaths.length > 0) {
       for (const item of monoScanPaths) {
         if (signal?.aborted) break;
         try {
@@ -3488,6 +3873,15 @@ export async function extractGameText(params: {
   signal?: AbortSignal;
 }): Promise<ExtractGameTextResult> {
   const { parserConfig, signal } = params;
+  if (!(await isDirectoryPath(params.gamePath))) {
+    return {
+      entries: [],
+      scannedFiles: [],
+      fileReports: [],
+      cancelled: false,
+      note: `Thư mục game không tồn tại hoặc ổ đĩa chưa được kết nối: ${params.gamePath}. Vui lòng kiểm tra lại đường dẫn thư mục game.`,
+    };
+  }
   const analysis = await analyzeGameDirectory(params.gamePath, { useCache: true }, signal);
 
   let baseResult: ExtractGameTextResult;

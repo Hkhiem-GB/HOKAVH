@@ -568,6 +568,9 @@ export function extractStructuredUnityLocalizationObjects(
   return { entries, handledPathIds };
 }
 
+const UNITY_NOISE_SCRIPT_RE =
+  /(?:^|\.)(?:InputActionAsset|UniversalRenderPipeline.*|HDRenderPipeline.*|TMP_SpriteAsset|TMP_StyleSheet|TMP_FontAsset|DebugUIHandler.*|VolumeProfile|PostProcess.*|AudioMixer.*|ShaderVariantCollection|NavMeshData|TerrainData)$/i;
+
 export function scanUnityMonoBehaviourStrings(
   buf: Buffer,
   parsed: ParsedUnityAssetsFile,
@@ -586,6 +589,7 @@ export function scanUnityMonoBehaviourStrings(
 
     const scriptPathId = obj.byteSize >= 28 ? buf.readBigInt64LE(abs + 20).toString() : '';
     const scriptName = scriptNamesByPid?.get(scriptPathId) ?? '';
+    if (scriptName && UNITY_NOISE_SCRIPT_RE.test(scriptName)) continue;
     const objSlice = buf.subarray(abs, abs + obj.byteSize);
 
     // Dừng trước khối UnityEvent / AssemblyQualifiedName để tuyệt đối không đụng tên hàm OnClick

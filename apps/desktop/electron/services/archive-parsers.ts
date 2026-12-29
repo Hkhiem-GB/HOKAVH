@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, open } from 'node:fs/promises';
+import { mkdir, open, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { inflateSync } from 'node:zlib';
 
@@ -70,6 +70,214 @@ export function decompressLz4Block(src: Buffer, uncompressedSize: number): Buffe
 }
 
 // ============================================================================
+// 1b. Pure-TS LZMA1 Block Decompressor (dùng cho UnityFS nén LZMA compType = 1)
+// ============================================================================
+export function decompressLzmaBlock(src: Buffer, uncompressedSize: number): Buffer {
+  if (src.length < 10) throw new Error('LZMA stream too short');
+  const prop = src[0]!;
+  if (prop >= 225) throw new Error('Invalid LZMA properties');
+  const lc = prop % 9;
+  const rem = Math.floor(prop / 9);
+  const lp = rem % 5;
+  const pb = Math.floor(rem / 5);
+  let dictSize = src.readUInt32LE(1);
+  if (dictSize === 0) dictSize = 1;
+  if (dictSize > 128 * 1024 * 1024) dictSize = 128 * 1024 * 1024;
+
+  let sOff = 5;
+  let range = 0xffffffff;
+  let code = 0;
+  for (let i = 0; i < 5; i += 1) {
+    code = ((code << 8) | (src[sOff++] ?? 0)) >>> 0;
+  }
+
+  const initProbs = (n: number): Uint16Array => new Uint16Array(n).fill(1024);
+
+  const decodeBit = (probs: Uint16Array, idx: number): number => {
+    const prob = probs[idx]!;
+    const bound = (range >>> 11) * prob;
+    if ((code >>> 0) < (bound >>> 0)) {
+      range = bound >>> 0;
+      probs[idx] = prob + ((2048 - prob) >>> 5);
+      if ((range & 0xff000000) === 0) {
+        code = ((code << 8) | (src[sOff++] ?? 0)) >>> 0;
+        range = (range << 8) >>> 0;
+      }
+      return 0;
+    }
+    range = (range - bound) >>> 0;
+    code = (code - bound) >>> 0;
+    probs[idx] = prob - (prob >>> 5);
+    if ((range & 0xff000000) === 0) {
+      code = ((code << 8) | (src[sOff++] ?? 0)) >>> 0;
+      range = (range << 8) >>> 0;
+    }
+    return 1;
+  };
+
+  const decodeBitTree = (probs: Uint16Array, baseOff: number, numBits: number): number => {
+    let m = 1;
+    for (let i = 0; i < numBits; i += 1) {
+      m = (m << 1) | decodeBit(probs, baseOff + m);
+    }
+    return m - (1 << numBits);
+  };
+
+  const decodeReverseBitTree = (probs: Uint16Array, baseOff: number, numBits: number): number => {
+    let m = 1;
+    let symbol = 0;
+    for (let i = 0; i < numBits; i += 1) {
+      const bit = decodeBit(probs, baseOff + m);
+      m = (m << 1) | bit;
+      symbol |= bit << i;
+    }
+    return symbol;
+  };
+
+  const decodeDirectBits = (numBits: number): number => {
+    let res = 0;
+    for (let i = numBits; i > 0; i -= 1) {
+      range >>>= 1;
+      const t = ((code - range) >>> 31) ^ 1;
+      if (t) code = (code - range) >>> 0;
+      res = (res << 1) | t;
+      if ((range & 0xff000000) === 0) {
+        code = ((code << 8) | (src[sOff++] ?? 0)) >>> 0;
+        range = (range << 8) >>> 0;
+      }
+    }
+    return res;
+  };
+
+  const posMask = (1 << pb) - 1;
+  const lpMask = (1 << lp) - 1;
+  const isMatch = initProbs(12 << 4);
+  const isRep = initProbs(12);
+  const isRepG0 = initProbs(12);
+  const isRepG1 = initProbs(12);
+  const isRepG2 = initProbs(12);
+  const isRep0Long = initProbs(12 << 4);
+  const posSlot = initProbs(4 << 6);
+  const posDecoders = initProbs(115);
+  const alignProbs = initProbs(16);
+  const lenChoice = initProbs(2);
+  const lenChoice2 = initProbs(2);
+  const lenLow = initProbs(16 << 3);
+  const lenMid = initProbs(16 << 3);
+  const lenHigh = initProbs(256);
+  const repLenChoice = initProbs(2);
+  const repLenChoice2 = initProbs(2);
+  const repLenLow = initProbs(16 << 3);
+  const repLenMid = initProbs(16 << 3);
+  const repLenHigh = initProbs(256);
+  const litProbs = initProbs((0x300) << (lc + lp));
+
+  const decodeLen = (isRepMode: boolean, posState: number): number => {
+    const c1 = isRepMode ? repLenChoice : lenChoice;
+    const c2 = isRepMode ? repLenChoice2 : lenChoice2;
+    const low = isRepMode ? repLenLow : lenLow;
+    const mid = isRepMode ? repLenMid : lenMid;
+    const high = isRepMode ? repLenHigh : lenHigh;
+    if (decodeBit(c1, 0) === 0) return decodeBitTree(low, posState << 3, 3) + 2;
+    if (decodeBit(c2, 0) === 0) return decodeBitTree(mid, posState << 3, 3) + 10;
+    return decodeBitTree(high, 0, 8) + 18;
+  };
+
+  const dst = Buffer.alloc(uncompressedSize);
+  let dOff = 0;
+  let state = 0;
+  let rep0 = 0;
+  let rep1 = 0;
+  let rep2 = 0;
+  let rep3 = 0;
+
+  while (dOff < uncompressedSize) {
+    const posState = dOff & posMask;
+    if (decodeBit(isMatch, (state << 4) + posState) === 0) {
+      const prevByte = dOff > 0 ? dst[dOff - 1]! : 0;
+      const litIdx = ((dOff & lpMask) << lc) + (prevByte >>> (8 - lc));
+      const base = litIdx * 0x300;
+      let sym = 1;
+      if (state >= 7) {
+        let matchByte = dOff - rep0 - 1 >= 0 ? dst[dOff - rep0 - 1]! : 0;
+        while (sym < 0x100) {
+          const matchBit = (matchByte >>> 7) & 1;
+          matchByte <<= 1;
+          const bit = decodeBit(litProbs, base + ((1 + matchBit) << 8) + sym);
+          sym = (sym << 1) | bit;
+          if (matchBit !== bit) break;
+        }
+      }
+      while (sym < 0x100) {
+        sym = (sym << 1) | decodeBit(litProbs, base + sym);
+      }
+      dst[dOff++] = sym & 0xff;
+      state = state < 4 ? 0 : state < 10 ? state - 3 : state - 6;
+    } else {
+      let len: number;
+      if (decodeBit(isRep, state) === 1) {
+        if (decodeBit(isRepG0, state) === 0) {
+          if (decodeBit(isRep0Long, (state << 4) + posState) === 0) {
+            state = state < 7 ? 9 : 11;
+            const srcPos = dOff - rep0 - 1;
+            if (srcPos < 0) throw new Error('LZMA invalid rep0');
+            dst[dOff++] = dst[srcPos]!;
+            continue;
+          }
+        } else {
+          let dist: number;
+          if (decodeBit(isRepG1, state) === 0) {
+            dist = rep1;
+          } else {
+            if (decodeBit(isRepG2, state) === 0) {
+              dist = rep2;
+            } else {
+              dist = rep3;
+              rep3 = rep2;
+            }
+            rep2 = rep1;
+          }
+          rep1 = rep0;
+          rep0 = dist;
+        }
+        len = decodeLen(true, posState);
+        state = state < 7 ? 8 : 11;
+      } else {
+        rep3 = rep2;
+        rep2 = rep1;
+        rep1 = rep0;
+        len = decodeLen(false, posState);
+        state = state < 7 ? 7 : 10;
+        const slot = decodeBitTree(posSlot, (Math.min(len - 2, 3) << 6), 6);
+        if (slot < 4) {
+          rep0 = slot;
+        } else {
+          const numDirectBits = (slot >>> 1) - 1;
+          rep0 = (2 | (slot & 1)) << numDirectBits;
+          if (slot < 14) {
+            rep0 += decodeReverseBitTree(posDecoders, rep0 - slot, numDirectBits);
+          } else {
+            rep0 += decodeDirectBits(numDirectBits - 4) << 4;
+            rep0 += decodeReverseBitTree(alignProbs, 0, 4);
+            if (rep0 === 0xffffffff) break;
+          }
+        }
+      }
+      if (rep0 >= dOff || rep0 >= dictSize) {
+        throw new Error('LZMA distance out of bounds');
+      }
+      const copyCount = Math.min(len, uncompressedSize - dOff);
+      let copySrc = dOff - rep0 - 1;
+      for (let i = 0; i < copyCount; i += 1) {
+        dst[dOff++] = dst[copySrc++]!;
+      }
+    }
+  }
+
+  return dst.subarray(0, dOff);
+}
+
+// ============================================================================
 // 2. UnityFS AssetBundle Reader (Uncompressed / LZ4 / LZ4HC)
 // ============================================================================
 export function extractUnityFsSerializedBlobs(buf: Buffer): Array<{ name: string; data: Buffer }> {
@@ -117,10 +325,11 @@ export function extractUnityFsSerializedBlobs(buf: Buffer): Array<{ name: string
   let blockInfoBuf: Buffer;
   if (compType === 0) {
     blockInfoBuf = compInfoBuf;
+  } else if (compType === 1) {
+    blockInfoBuf = decompressLzmaBlock(compInfoBuf, uncompInfoSize);
   } else if (compType === 2 || compType === 3) {
     blockInfoBuf = decompressLz4Block(compInfoBuf, uncompInfoSize);
   } else {
-    // LZMA (1) không giải nén trực tiếp trong pure JS ở bước này
     return [];
   }
 
@@ -176,6 +385,8 @@ export function extractUnityFsSerializedBlobs(buf: Buffer): Array<{ name: string
     const bComp = blk.flags & 0x3f;
     if (bComp === 0) {
       dataParts.push(slice);
+    } else if (bComp === 1) {
+      dataParts.push(decompressLzmaBlock(slice, blk.uncompSize));
     } else if (bComp === 2 || bComp === 3) {
       dataParts.push(decompressLz4Block(slice, blk.uncompSize));
     } else {
@@ -259,6 +470,8 @@ export async function extractUnityFsSerializedBlobsFromFile(
     let blockInfoBuf: Buffer;
     if (compType === 0) {
       blockInfoBuf = compInfoBuf;
+    } else if (compType === 1) {
+      blockInfoBuf = decompressLzmaBlock(compInfoBuf, uncompInfoSize);
     } else if (compType === 2 || compType === 3) {
       blockInfoBuf = decompressLz4Block(compInfoBuf, uncompInfoSize);
     } else {
@@ -336,10 +549,15 @@ export async function extractUnityFsSerializedBlobsFromFile(
       if (cached) return cached;
       const blk = blocks[idx]!;
       const bComp = blk.flags & 0x3f;
-      if (bComp !== 0 && bComp !== 2 && bComp !== 3) return null;
+      if (bComp !== 0 && bComp !== 1 && bComp !== 2 && bComp !== 3) return null;
       const raw = Buffer.alloc(blk.compSize);
       await handle.read(raw, 0, blk.compSize, blk.diskOff);
-      const plain = bComp === 0 ? raw : decompressLz4Block(raw, blk.uncompSize);
+      const plain =
+        bComp === 0
+          ? raw
+          : bComp === 1
+            ? decompressLzmaBlock(raw, blk.uncompSize)
+            : decompressLz4Block(raw, blk.uncompSize);
       blockCache.set(idx, plain);
       return plain;
     };
@@ -432,6 +650,8 @@ export function patchUnityFsBundle(
   try {
     if (compType === 0) {
       blockInfoBuf = compInfoBuf;
+    } else if (compType === 1) {
+      blockInfoBuf = decompressLzmaBlock(compInfoBuf, uncompInfoSize);
     } else if (compType === 2 || compType === 3) {
       blockInfoBuf = decompressLz4Block(compInfoBuf, uncompInfoSize);
     } else {
@@ -495,6 +715,8 @@ export function patchUnityFsBundle(
       const bComp = blk.flags & 0x3f;
       if (bComp === 0) {
         dataParts.push(slice);
+      } else if (bComp === 1) {
+        dataParts.push(decompressLzmaBlock(slice, blk.uncompSize));
       } else if (bComp === 2 || bComp === 3) {
         dataParts.push(decompressLz4Block(slice, blk.uncompSize));
       } else {
@@ -1329,4 +1551,462 @@ export function patchSubtitleContent(
     return [...lines.slice(0, timeIdx + 1), nextText].join('\r\n');
   });
   return { text: (hasBom ? '\uFEFF' : '') + nextBlocks.join('\r\n\r\n'), updated };
+}
+
+// ============================================================================
+// 6. Electron ASAR Archive Reader
+// ============================================================================
+export type AsarEntry = {
+  path: string;
+  offset: number;
+  size: number;
+};
+
+export async function readElectronAsarIndex(asarPath: string): Promise<AsarEntry[]> {
+  const handle = await open(asarPath, 'r');
+  try {
+    const st = await handle.stat();
+    if (st.size < 16) return [];
+
+    const hdr = Buffer.alloc(16);
+    await handle.read(hdr, 0, 16, 0);
+    if (hdr.readUInt32LE(0) !== 4) return [];
+
+    const headerSize = hdr.readUInt32LE(4);
+    const jsonLen = hdr.readUInt32LE(12);
+    if (jsonLen <= 0 || jsonLen > 64 * 1024 * 1024 || 16 + jsonLen > st.size) {
+      return [];
+    }
+
+    const jsonBuf = Buffer.alloc(jsonLen);
+    await handle.read(jsonBuf, 0, jsonLen, 16);
+    const root = JSON.parse(jsonBuf.toString('utf8')) as {
+      files?: Record<string, unknown>;
+    };
+    if (!root || typeof root !== 'object' || !root.files) return [];
+
+    const dataBaseOffset = 8 + headerSize;
+    const entries: AsarEntry[] = [];
+
+    const walk = (nodeMap: Record<string, unknown>, prefix: string): void => {
+      for (const [name, rawVal] of Object.entries(nodeMap)) {
+        if (!rawVal || typeof rawVal !== 'object') continue;
+        const val = rawVal as {
+          files?: Record<string, unknown>;
+          offset?: string | number;
+          size?: number;
+          unpacked?: boolean;
+        };
+        const fullRel = prefix ? `${prefix}/${name}` : name;
+        if (val.files && typeof val.files === 'object') {
+          walk(val.files, fullRel);
+        } else if (!val.unpacked && typeof val.size === 'number' && val.offset !== undefined) {
+          const relOffset = Number(val.offset);
+          if (Number.isFinite(relOffset) && val.size > 0 && dataBaseOffset + relOffset + val.size <= st.size) {
+            entries.push({
+              path: fullRel,
+              offset: dataBaseOffset + relOffset,
+              size: val.size,
+            });
+          }
+        }
+      }
+    };
+
+    walk(root.files, '');
+    return entries;
+  } catch {
+    return [];
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+export async function extractElectronAsarEntry(asarPath: string, entry: AsarEntry): Promise<Buffer> {
+  const handle = await open(asarPath, 'r');
+  try {
+    const out = Buffer.alloc(entry.size);
+    await handle.read(out, 0, entry.size, entry.offset);
+    return out;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+export async function patchElectronAsarEntries(
+  srcAsarPath: string,
+  destAsarPath: string,
+  replacements: Map<string, Buffer>,
+): Promise<number> {
+  if (replacements.size === 0) return 0;
+
+  const repLower = new Map<string, Buffer>();
+  for (const [k, v] of replacements.entries()) {
+    repLower.set(k.replace(/\\/g, '/').toLowerCase(), v);
+  }
+
+  const handle = await open(srcAsarPath, 'r');
+  try {
+    const st = await handle.stat();
+    if (st.size < 16) return 0;
+
+    const hdr = Buffer.alloc(16);
+    await handle.read(hdr, 0, 16, 0);
+    if (hdr.readUInt32LE(0) !== 4) return 0;
+
+    const headerSize = hdr.readUInt32LE(4);
+    const jsonLen = hdr.readUInt32LE(12);
+    if (jsonLen <= 0 || jsonLen > 64 * 1024 * 1024 || 16 + jsonLen > st.size) {
+      return 0;
+    }
+
+    const jsonBuf = Buffer.alloc(jsonLen);
+    await handle.read(jsonBuf, 0, jsonLen, 16);
+    const root = JSON.parse(jsonBuf.toString('utf8')) as {
+      files?: Record<string, unknown>;
+    };
+    if (!root || typeof root !== 'object' || !root.files) return 0;
+
+    const dataBaseOffset = 8 + headerSize;
+    const orderedNodes: Array<{
+      path: string;
+      oldOffset: number;
+      oldSize: number;
+      node: Record<string, unknown>;
+    }> = [];
+
+    const walk = (nodeMap: Record<string, unknown>, prefix: string): void => {
+      for (const [name, rawVal] of Object.entries(nodeMap)) {
+        if (!rawVal || typeof rawVal !== 'object') continue;
+        const val = rawVal as Record<string, unknown> & {
+          files?: Record<string, unknown>;
+          offset?: string | number;
+          size?: number;
+          unpacked?: boolean;
+        };
+        const fullRel = prefix ? `${prefix}/${name}` : name;
+        if (val.files && typeof val.files === 'object') {
+          walk(val.files, fullRel);
+        } else if (!val.unpacked && typeof val.size === 'number' && val.offset !== undefined) {
+          const relOffset = Number(val.offset);
+          if (Number.isFinite(relOffset) && val.size >= 0 && dataBaseOffset + relOffset + val.size <= st.size) {
+            orderedNodes.push({
+              path: fullRel,
+              oldOffset: relOffset,
+              oldSize: val.size,
+              node: val,
+            });
+          }
+        }
+      }
+    };
+
+    walk(root.files, '');
+
+    let patchedCount = 0;
+    let cursor = 0;
+    const payloadChunks: Buffer[] = [];
+
+    for (const item of orderedNodes) {
+      const replacement = repLower.get(item.path.toLowerCase());
+      let chunk: Buffer;
+      if (replacement) {
+        chunk = replacement;
+        patchedCount += 1;
+        if (item.node.integrity && typeof item.node.integrity === 'object') {
+          const hashHex = createHash('sha256').update(chunk).digest('hex');
+          item.node.integrity = {
+            algorithm: 'SHA256',
+            hash: hashHex,
+            blockSize: Math.max(4 * 1024 * 1024, chunk.length),
+            blocks: [hashHex],
+          };
+        }
+      } else {
+        chunk = Buffer.alloc(item.oldSize);
+        if (item.oldSize > 0) {
+          await handle.read(chunk, 0, item.oldSize, dataBaseOffset + item.oldOffset);
+        }
+      }
+      item.node.offset = String(cursor);
+      item.node.size = chunk.length;
+      cursor += chunk.length;
+      payloadChunks.push(chunk);
+    }
+
+    if (patchedCount === 0) return 0;
+
+    const newJsonBuf = Buffer.from(JSON.stringify(root), 'utf8');
+    const alignedJsonLen = (newJsonBuf.length + 3) & ~3;
+    const newHeaderSize = alignedJsonLen + 8;
+    const headerBuf = Buffer.alloc(16 + alignedJsonLen);
+    headerBuf.writeUInt32LE(4, 0);
+    headerBuf.writeUInt32LE(newHeaderSize, 4);
+    headerBuf.writeUInt32LE(newHeaderSize - 4, 8);
+    headerBuf.writeUInt32LE(newJsonBuf.length, 12);
+    newJsonBuf.copy(headerBuf, 16);
+
+    await mkdir(dirname(destAsarPath), { recursive: true });
+    await writeFile(destAsarPath, Buffer.concat([headerBuf, ...payloadChunks]));
+    return patchedCount;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+// ============================================================================
+// 7. Ren'Py Compiled .rpyc (RENPY RPC2 / zlib Pickle AST) String Extractor
+// ============================================================================
+function extractPickleUnicodeStrings(pickleBuf: Buffer): string[] {
+  const out: string[] = [];
+  let off = 0;
+
+  while (off < pickleBuf.length) {
+    const op = pickleBuf[off++]!;
+    switch (op) {
+      case 0x80: // PROTO
+        off += 1;
+        break;
+      case 0x95: // FRAME
+        off += 8;
+        break;
+      case 0x4b: // BININT1
+      case 0x68: // BINGET
+      case 0x71: // BINPUT
+        off += 1;
+        break;
+      case 0x4d: // BININT2
+        off += 2;
+        break;
+      case 0x4a: // BININT
+      case 0x6a: // LONG_BINGET
+      case 0x72: // LONG_BINPUT
+        off += 4;
+        break;
+      case 0x47: // BINFLOAT
+        off += 8;
+        break;
+      case 0x8a: { // LONG1
+        const n = pickleBuf[off++] ?? 0;
+        off += n;
+        break;
+      }
+      case 0x8b: { // LONG4
+        if (off + 4 > pickleBuf.length) return out;
+        const n = pickleBuf.readInt32LE(off);
+        off += 4 + Math.max(0, n);
+        break;
+      }
+      case 0x8c: { // SHORT_BINUNICODE
+        const len = pickleBuf[off++] ?? 0;
+        if (off + len > pickleBuf.length) return out;
+        out.push(pickleBuf.subarray(off, off + len).toString('utf8'));
+        off += len;
+        break;
+      }
+      case 0x58: { // BINUNICODE
+        if (off + 4 > pickleBuf.length) return out;
+        const len = pickleBuf.readUInt32LE(off);
+        off += 4;
+        if (len > pickleBuf.length - off) return out;
+        out.push(pickleBuf.subarray(off, off + len).toString('utf8'));
+        off += len;
+        break;
+      }
+      case 0x8d: { // BINUNICODE8
+        if (off + 8 > pickleBuf.length) return out;
+        const len = Number(pickleBuf.readBigUInt64LE(off));
+        off += 8;
+        if (len < 0 || len > pickleBuf.length - off) return out;
+        out.push(pickleBuf.subarray(off, off + len).toString('utf8'));
+        off += len;
+        break;
+      }
+      case 0x55: // SHORT_BINSTRING
+      case 0x43: { // SHORT_BINBYTES
+        const len = pickleBuf[off++] ?? 0;
+        if (off + len > pickleBuf.length) return out;
+        if (op === 0x55) {
+          out.push(pickleBuf.subarray(off, off + len).toString('utf8'));
+        }
+        off += len;
+        break;
+      }
+      case 0x54: // BINSTRING
+      case 0x42: { // BINBYTES
+        if (off + 4 > pickleBuf.length) return out;
+        const len = pickleBuf.readUInt32LE(off);
+        off += 4;
+        if (len > pickleBuf.length - off) return out;
+        if (op === 0x54) {
+          out.push(pickleBuf.subarray(off, off + len).toString('utf8'));
+        }
+        off += len;
+        break;
+      }
+      case 0x8e: { // BINBYTES8
+        if (off + 8 > pickleBuf.length) return out;
+        const len = Number(pickleBuf.readBigUInt64LE(off));
+        off += 8 + Math.max(0, len);
+        break;
+      }
+      case 0x63: // GLOBAL (2 newline lines)
+      case 0x69: { // INST
+        const nl1 = pickleBuf.indexOf(0x0a, off);
+        if (nl1 < 0) return out;
+        const nl2 = pickleBuf.indexOf(0x0a, nl1 + 1);
+        if (nl2 < 0) return out;
+        off = nl2 + 1;
+        break;
+      }
+      case 0x49: // INT
+      case 0x46: // FLOAT
+      case 0x4c: // LONG
+      case 0x53: // STRING
+      case 0x56: // UNICODE
+      case 0x70: // PUT
+      case 0x67: { // GET
+        const nl = pickleBuf.indexOf(0x0a, off);
+        if (nl < 0) return out;
+        if (op === 0x53 || op === 0x56) {
+          const line = pickleBuf.subarray(off, nl).toString('utf8').replace(/^['"]|['"]$/g, '');
+          if (line) out.push(line);
+        }
+        off = nl + 1;
+        break;
+      }
+      case 0x2e: // STOP
+        return out;
+      default:
+        break;
+    }
+  }
+  return out;
+}
+
+export function extractRenPyRpycStrings(rpycBuf: Buffer): string[] {
+  if (rpycBuf.length < 16) return [];
+
+  let compressedChunk: Buffer | null = null;
+  if (rpycBuf.subarray(0, 10).toString('ascii') === 'RENPY RPC2') {
+    let off = 10;
+    while (off + 12 <= rpycBuf.length) {
+      const slot = rpycBuf.readUInt32LE(off);
+      const start = rpycBuf.readUInt32LE(off + 4);
+      const length = rpycBuf.readUInt32LE(off + 8);
+      off += 12;
+      if (slot === 0) break;
+      if (slot === 1 && start > 0 && length > 0 && start + length <= rpycBuf.length) {
+        compressedChunk = rpycBuf.subarray(start, start + length);
+        break;
+      }
+    }
+  } else {
+    compressedChunk = rpycBuf;
+  }
+
+  if (!compressedChunk) return [];
+  let pickleBuf: Buffer;
+  try {
+    pickleBuf = inflateSync(compressedChunk);
+  } catch {
+    return [];
+  }
+
+  const rawStrings = extractPickleUnicodeStrings(pickleBuf);
+  const seen = new Set<string>();
+  const results: string[] = [];
+
+  for (const s of rawStrings) {
+    const trimmed = s.trim();
+    if (trimmed.length < 2 || trimmed.length > 2000) continue;
+    if (/^(?:renpy|store|python|__init__|what|who|with|interact|attributes|temporary_attributes|identifier|rollback|filename|linenumber|next|block|items|caption|action|arguments|code|source|bytecode|py|rpy|rpyc|screens|atl|transform|style|init|label|scene|show|play|stop|queue|jump|call|return|python|default|define)$/i.test(trimmed)) {
+      continue;
+    }
+    if (/^(?:game\/|renpy\/|images\/|audio\/|gui\/|fonts\/|tl\/)/.test(trimmed)) continue;
+    if (/\.(?:png|jpg|jpeg|webp|ogg|mp3|wav|mp4|webm|ttf|otf|rpy|rpyc|rpym|py)$/i.test(trimmed)) continue;
+    if (/^[a-z_][a-z0-9_]*$/i.test(trimmed) && !trimmed.includes(' ')) continue;
+    if (/^[a-z0-9_]+\.[a-z0-9_.]+$/i.test(trimmed) && !trimmed.includes(' ')) continue;
+    if (!/[A-Za-z\u00C0-\u1EF9\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/.test(trimmed)) continue;
+    if (!trimmed.includes(' ') && trimmed.length < 4) continue;
+    if (seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    results.push(trimmed);
+  }
+
+  return results;
+}
+
+// ============================================================================
+// 8. Godot .gd Script & Binary .translation (RSRC) String Extractor
+// ============================================================================
+export function extractGodotGdScriptStrings(
+  content: string,
+): Array<{ context: string; source: string }> {
+  const out: Array<{ context: string; source: string }> = [];
+  const lines = content.split(/\r?\n/);
+
+  lines.forEach((rawLine, idx) => {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) return;
+
+    // 1. Lời gọi tr("...")
+    for (const m of trimmed.matchAll(/\btr\s*\(\s*"((?:\\.|[^"\\])+)"\s*\)/g)) {
+      const val = (m[1] ?? '').replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+      if (val.trim()) {
+        out.push({ context: `GDScript tr() [${idx}]`, source: val });
+      }
+    }
+
+    // 2. Thuộc tính UI / hội thoại phổ biến: text = "...", dialog_text = "..."
+    const propMatch = trimmed.match(
+      /\b(?:text|dialog_text|placeholder_text|tooltip_text|title|caption|description|message)\s*=\s*"((?:\\.|[^"\\])+)"/,
+    );
+    if (propMatch?.[1]) {
+      const val = propMatch[1].replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+      if (val.trim()) {
+        out.push({ context: `GDScript [${idx}]`, source: val });
+      }
+    }
+  });
+
+  return out;
+}
+
+export function extractGodotBinaryTranslationStrings(buf: Buffer): string[] {
+  if (buf.length < 32 || buf.subarray(0, 4).toString('ascii') !== 'RSRC') {
+    return [];
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  // Quét chuỗi UTF-8 có độ dài 4-byte LE hợp lệ trong Godot RSRC
+  for (let off = 16; off + 8 < buf.length; off += 4) {
+    const len = buf.readInt32LE(off);
+    if (len < 3 || len > 4096 || off + 4 + len > buf.length) continue;
+    const raw = buf.subarray(off + 4, off + 4 + len);
+    // Godot string thường kết thúc bằng '\0'
+    const strBytes = raw[raw.length - 1] === 0 ? raw.subarray(0, raw.length - 1) : raw;
+    if (strBytes.length < 2) continue;
+    let hasBadCtrl = false;
+    for (let i = 0; i < strBytes.length; i += 1) {
+      const b = strBytes[i]!;
+      if (b < 32 && b !== 9 && b !== 10 && b !== 13) {
+        hasBadCtrl = true;
+        break;
+      }
+    }
+    if (hasBadCtrl) continue;
+    const text = strBytes.toString('utf8');
+    if (text.includes('\uFFFD')) continue;
+    const trimmed = text.trim();
+    if (!trimmed || !/[A-Za-z\u00C0-\u1EF9]/.test(trimmed)) continue;
+    if (/^(?:OptimizedTranslation|PHashTranslation|Translation|Resource|res:\/\/|en|fr|de|es|it|pt|ru|ja|ko|zh)/i.test(trimmed) && !trimmed.includes(' ')) {
+      continue;
+    }
+    if (/^[A-Z0-9_.-]+$/.test(trimmed) && !trimmed.includes(' ')) continue;
+    if (seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
 }
