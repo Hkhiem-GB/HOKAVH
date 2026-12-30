@@ -5,6 +5,11 @@ import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { resolveProjectsRoot } from './game-patcher';
 import type { PackageManifest } from './game-patcher';
+import {
+  createZipFromDirectory,
+  extractZipWithPassword,
+  inspectZipEncryption,
+} from './zip-archive';
 
 const execFileAsync = promisify(execFile);
 
@@ -13,6 +18,7 @@ export type ShareZipExportResult = {
   fileName: string;
   includesBatchInstaller: boolean;
   containsProxyDll: boolean;
+  isPasswordProtected: boolean;
 };
 
 export type ImportedPackageResult = {
@@ -28,6 +34,9 @@ export type ImportedPackageResult = {
   builtAt: string;
   containsProxyDll: boolean;
   importedFrom: string;
+  needsPassword?: boolean;
+  wrongPassword?: boolean;
+  usesAes?: boolean;
 };
 
 function escapePsSingleQuoted(value: string): string {
@@ -619,6 +628,7 @@ async function copyRecursive(srcDir: string, destDir: string): Promise<void> {
 export async function exportShareableZip(params: {
   packageDir: string;
   targetZipPath: string;
+  password?: string;
 }): Promise<ShareZipExportResult> {
   const manifestPath = join(params.packageDir, 'hokapack-manifest.json');
   const payloadDir = join(params.packageDir, 'payload');
@@ -629,6 +639,7 @@ export async function exportShareableZip(params: {
 
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as PackageManifest;
   const containsProxyDll = hasProxyDllInManifest(manifest);
+  const password = params.password?.trim() ? params.password : '';
 
   const stageDir = join(dirname(params.packageDir), `_share_stage_${manifest.packageId}`);
   await rm(stageDir, { recursive: true, force: true });
@@ -650,18 +661,27 @@ export async function exportShareableZip(params: {
       await rm(params.targetZipPath, { force: true });
     }
 
-    const ps = [
-      'Add-Type -AssemblyName System.IO.Compression.FileSystem',
-      `[System.IO.Compression.ZipFile]::CreateFromDirectory('${escapePsSingleQuoted(stageDir)}', '${escapePsSingleQuoted(params.targetZipPath)}', [System.IO.Compression.CompressionLevel]::Optimal, $false)`,
-    ].join('; ');
+    if (password) {
+      await createZipFromDirectory({
+        sourceDir: stageDir,
+        targetZipPath: params.targetZipPath,
+        password,
+      });
+    } else {
+      const ps = [
+        'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+        `[System.IO.Compression.ZipFile]::CreateFromDirectory('${escapePsSingleQuoted(stageDir)}', '${escapePsSingleQuoted(params.targetZipPath)}', [System.IO.Compression.CompressionLevel]::Optimal, $false)`,
+      ].join('; ');
 
-    await runPowerShellEncoded(ps);
+      await runPowerShellEncoded(ps);
+    }
 
     return {
       zipPath: params.targetZipPath,
       fileName: basename(params.targetZipPath),
       includesBatchInstaller: true,
       containsProxyDll,
+      isPasswordProtected: Boolean(password),
     };
   } finally {
     await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
@@ -694,6 +714,7 @@ async function locatePackageRoot(extractedDir: string): Promise<string | null> {
 export async function importShareablePackage(params: {
   sourceFilePath: string;
   projectsDir: string;
+  password?: string;
 }): Promise<ImportedPackageResult> {
   if (!existsSync(params.sourceFilePath)) {
     throw new Error('Tệp gói Việt hóa đã chọn không tồn tại.');
@@ -711,11 +732,45 @@ export async function importShareablePackage(params: {
     if (lower.endsWith('.zip') || lower.endsWith('.hokapack')) {
       tempExtractDir = join(importedRoot, `_tmp_extract_${Date.now()}`);
       await mkdir(tempExtractDir, { recursive: true });
-      const ps = [
-        'Add-Type -AssemblyName System.IO.Compression.FileSystem',
-        `[System.IO.Compression.ZipFile]::ExtractToDirectory('${escapePsSingleQuoted(params.sourceFilePath)}', '${escapePsSingleQuoted(tempExtractDir)}')`,
-      ].join('; ');
-      await runPowerShellEncoded(ps);
+
+      const encInfo = await inspectZipEncryption(params.sourceFilePath);
+      if (encInfo.isEncrypted || params.password) {
+        const extractRes = await extractZipWithPassword({
+          zipPath: params.sourceFilePath,
+          destDir: tempExtractDir,
+          password: params.password,
+        });
+        if (extractRes.usesAes) {
+          throw new Error(
+            'Tệp .zip đang dùng mã hóa WinZip AES. Hãy giải nén bằng WinRAR / 7-Zip rồi chọn tệp hokapack-manifest.json.',
+          );
+        }
+        if (extractRes.needsPassword || extractRes.wrongPassword) {
+          return {
+            packageId: '',
+            packageName: basename(params.sourceFilePath),
+            packageDir: '',
+            projectId: '',
+            gameName: '',
+            engine: '',
+            version: '',
+            filesWritten: [],
+            translatedCount: 0,
+            builtAt: '',
+            containsProxyDll: false,
+            importedFrom: params.sourceFilePath,
+            needsPassword: true,
+            wrongPassword: Boolean(extractRes.wrongPassword),
+            usesAes: extractRes.usesAes,
+          };
+        }
+      } else {
+        const ps = [
+          'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+          `[System.IO.Compression.ZipFile]::ExtractToDirectory('${escapePsSingleQuoted(params.sourceFilePath)}', '${escapePsSingleQuoted(tempExtractDir)}')`,
+        ].join('; ');
+        await runPowerShellEncoded(ps);
+      }
 
       const located = await locatePackageRoot(tempExtractDir);
       if (!located) {

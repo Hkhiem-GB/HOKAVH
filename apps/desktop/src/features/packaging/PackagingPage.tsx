@@ -63,6 +63,8 @@ export default function PackagingPage({
   const [localCheckedIds, setLocalCheckedIds] = useState<string[]>([]);
   const [isBuilding, setIsBuilding] = useState(false);
   const [isExportingZip, setIsExportingZip] = useState(false);
+  const [zipPassword, setZipPassword] = useState('');
+  const [showZipPassword, setShowZipPassword] = useState(false);
   const [exportedZipResult, setExportedZipResult] = useState<ShareZipExportResult | null>(null);
   const [buildError, setBuildError] = useState('');
   const [latestBuilt, setLatestBuilt] = useState<BuiltPackageRecord | null>(null);
@@ -378,6 +380,7 @@ export default function PackagingPage({
       const exported = await window.hokavh.exportShareableZip({
         packageDir: activeBuiltPackage.packageDir,
         defaultFileName: `${activeBuiltPackage.packageId}-share.zip`,
+        ...(zipPassword.trim() ? { password: zipPassword.trim() } : {}),
       });
       if (exported) {
         setExportedZipResult(exported);
@@ -694,12 +697,46 @@ export default function PackagingPage({
                 <div style={{ marginTop: 8, fontSize: 12 }}>
                   <strong>Đã xuất gói chia sẻ cho bạn bè:</strong>{' '}
                   <span className="workspace-code">{exportedZipResult.zipPath}</span>{' '}
+                  {exportedZipResult.isPasswordProtected && (
+                    <Badge variant="warning">Có mật khẩu</Badge>
+                  )}{' '}
                   (gồm <span className="workspace-code">Cai_Viet_Hoa.bat</span>,{' '}
                   <span className="workspace-code">Go_Viet_Hoa.bat</span>,{' '}
                   <span className="workspace-code">HUONG_DAN_CAI_DAT.txt</span> và{' '}
                   <span className="workspace-code">payload/</span>)
                 </div>
               )}
+              <div
+                style={{
+                  marginTop: 10,
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <input
+                  type={showZipPassword ? 'text' : 'password'}
+                  className="workspace-input"
+                  style={{ width: 'min(100%, 260px)', padding: '6px 10px', fontSize: 12 }}
+                  placeholder="Mật khẩu bảo vệ .zip (tùy chọn)"
+                  value={zipPassword}
+                  onChange={(event) => setZipPassword(event.target.value)}
+                />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setShowZipPassword((prev) => !prev)}
+                >
+                  {showZipPassword ? 'Ẩn MK' : 'Hiện MK'}
+                </Button>
+                {zipPassword.trim() && (
+                  <small style={{ color: '#eabf70' }}>
+                    Tệp .zip sẽ được mã hóa PKZIP (tương thích WinRAR, 7-Zip, Windows & HOKAVH).
+                  </small>
+                )}
+              </div>
               <div className="workspace-actions-row" style={{ marginTop: 10 }}>
                 <Button
                   variant="primary"

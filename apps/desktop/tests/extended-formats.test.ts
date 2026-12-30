@@ -25,6 +25,8 @@ import { buildSystemPrompt } from '../electron/services/ai-prompt-builder';
 import {
   buildInstallBatchScript,
   buildUninstallBatchScript,
+  exportShareableZip,
+  importShareablePackage,
 } from '../electron/services/package-share';
 import { resolveVietnameseLanguageName } from '../src/utils/language-names';
 
@@ -634,6 +636,81 @@ test('share zip install and uninstall WinForms modal batch scripts extract clean
       );
       assert.equal(stdout.trim(), 'OK', `${label} should parse cleanly in PowerShell`);
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('exportShareableZip & importShareablePackage support PKZIP password protection end-to-end', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hokavh-zip-pwd-'));
+  try {
+    const pkgDir = join(dir, 'pkg');
+    const payloadDir = join(pkgDir, 'payload', 'locales');
+    const projectsDir = join(dir, 'projects');
+    await mkdir(payloadDir, { recursive: true });
+    await mkdir(projectsDir, { recursive: true });
+
+    await writeFile(join(payloadDir, 'en.json'), JSON.stringify({ hello: 'Xin chào' }), 'utf8');
+    await writeFile(
+      join(pkgDir, 'hokapack-manifest.json'),
+      JSON.stringify({
+        packageId: 'pwd-pkg',
+        packageName: 'pwd-pkg.hokapack',
+        projectId: 'p1',
+        gameName: 'SecretGame',
+        engine: 'Khác',
+        platform: 'Bản rời (DRM-Free)',
+        version: '1.0.0',
+        releaseNotes: 'Encrypted share test',
+        preferSafeMod: true,
+        translatedCount: 1,
+        builtAt: new Date().toISOString(),
+        files: [
+          {
+            packageRelative: 'locales/en.json',
+            gameRelative: 'locales/en.json',
+            mode: 'replace',
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const zipPath = join(dir, 'SecretGame-share.zip');
+    const exported = await exportShareableZip({
+      packageDir: pkgDir,
+      targetZipPath: zipPath,
+      password: 'Hokavh@2026',
+    });
+    assert.equal(exported.isPasswordProtected, true);
+
+    const noPwdRes = await importShareablePackage({
+      sourceFilePath: zipPath,
+      projectsDir,
+    });
+    assert.equal(noPwdRes.needsPassword, true);
+    assert.equal(noPwdRes.wrongPassword, false);
+
+    const wrongPwdRes = await importShareablePackage({
+      sourceFilePath: zipPath,
+      projectsDir,
+      password: 'wrong-password',
+    });
+    assert.equal(wrongPwdRes.needsPassword, true);
+    assert.equal(wrongPwdRes.wrongPassword, true);
+
+    const okRes = await importShareablePackage({
+      sourceFilePath: zipPath,
+      projectsDir,
+      password: 'Hokavh@2026',
+    });
+    assert.equal(okRes.needsPassword, undefined);
+    assert.equal(okRes.gameName, 'SecretGame');
+    assert.equal(okRes.translatedCount, 1);
+    const extractedJson = JSON.parse(
+      await readFile(join(okRes.packageDir, 'payload', 'locales', 'en.json'), 'utf8'),
+    ) as { hello: string };
+    assert.equal(extractedJson.hello, 'Xin chào');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

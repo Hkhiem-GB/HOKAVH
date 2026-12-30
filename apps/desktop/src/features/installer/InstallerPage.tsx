@@ -4,6 +4,13 @@ import { PLATFORM_GUIDES } from '../../data/translation-styles';
 import type { BuiltPackageRecord, Game, LocalizationProject } from '../../types/workspace';
 import { resolveGameWorkflowState } from '../../utils/workflow-status';
 
+type ImportShareResult = {
+  record?: BuiltPackageRecord;
+  needsPassword?: boolean;
+  wrongPassword?: boolean;
+  sourceFilePath?: string;
+};
+
 type InstallerPageProps = {
   games: Game[];
   projects: LocalizationProject[];
@@ -15,7 +22,10 @@ type InstallerPageProps = {
     backupBeforeInstall: boolean,
   ) => Promise<string>;
   onUninstallPatch: (gameId: string) => Promise<string>;
-  onImportPackage: () => Promise<BuiltPackageRecord | null>;
+  onImportPackage: (options?: {
+    sourceFilePath?: string;
+    password?: string;
+  }) => Promise<ImportShareResult | null>;
   onGoToLibrary: () => void;
   onGoToPackaging: () => void;
 };
@@ -41,6 +51,8 @@ export default function InstallerPage({
   const [isInstalling, setIsInstalling] = useState(false);
   const [isUninstalling, setIsUninstalling] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
+  const [pendingZipPath, setPendingZipPath] = useState('');
+  const [zipPasswordInput, setZipPasswordInput] = useState('');
   const [feedback, setFeedback] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
   const [antiCheatScan, setAntiCheatScan] = useState<{
@@ -100,13 +112,23 @@ export default function InstallerPage({
     liveAntiCheat?.detected && chosenPackage?.containsProxyDll,
   );
 
-  const handleImport = async () => {
+  const handleImport = async (override?: { sourceFilePath?: string; password?: string }) => {
     setErrorMessage('');
     setFeedback('');
     setIsImporting(true);
     try {
-      const imported = await onImportPackage();
+      const result = await onImportPackage(override);
+      if (result?.needsPassword && result.sourceFilePath) {
+        setPendingZipPath(result.sourceFilePath);
+        if (result.wrongPassword) {
+          setErrorMessage('Mật khẩu giải nén tệp .zip không đúng. Vui lòng thử lại.');
+        }
+        return;
+      }
+      const imported = result?.record;
       if (imported) {
+        setPendingZipPath('');
+        setZipPasswordInput('');
         setSelectedPackageId(imported.packageId);
         const matchingGame = games.find(
           (g) => normalizeGameTitle(g.name) === normalizeGameTitle(imported.gameName),
@@ -182,6 +204,56 @@ export default function InstallerPage({
 
       {errorMessage && <div className="workspace-notice warning">{errorMessage}</div>}
       {feedback && <div className="workspace-notice success">{feedback}</div>}
+
+      {pendingZipPath && (
+        <Card>
+          <div className="workspace-section-head">
+            <div>
+              <h3>Nhập mật khẩu tệp .zip</h3>
+              <p>
+                Gói <span className="workspace-code">{pendingZipPath}</span> đang được bảo vệ bằng mật
+                khẩu.
+              </p>
+            </div>
+          </div>
+          <div className="workspace-actions-row" style={{ gap: 10, flexWrap: 'wrap' }}>
+            <input
+              type="password"
+              className="workspace-input"
+              style={{ width: 'min(100%, 300px)' }}
+              placeholder="Nhập mật khẩu giải nén .zip..."
+              value={zipPasswordInput}
+              onChange={(event) => setZipPasswordInput(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && zipPasswordInput) {
+                  void handleImport({ sourceFilePath: pendingZipPath, password: zipPasswordInput });
+                }
+              }}
+            />
+            <Button
+              variant="primary"
+              loading={isImporting}
+              disabled={!zipPasswordInput}
+              onClick={() =>
+                void handleImport({ sourceFilePath: pendingZipPath, password: zipPasswordInput })
+              }
+            >
+              Mở khóa & Nhập gói
+            </Button>
+            <Button
+              variant="ghost"
+              disabled={isImporting}
+              onClick={() => {
+                setPendingZipPath('');
+                setZipPasswordInput('');
+                setErrorMessage('');
+              }}
+            >
+              Huỷ
+            </Button>
+          </div>
+        </Card>
+      )}
 
       {selectedGame ? (
         <div className="workspace-grid-2">

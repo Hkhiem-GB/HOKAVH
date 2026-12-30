@@ -93,11 +93,14 @@ const hokavhAPI = {
 
   buildLocalizationPackage: (input: unknown) => ipcRenderer.invoke('package:build', input),
 
-  exportShareableZip: (params: { packageDir: string; defaultFileName?: string }) =>
+  exportShareableZip: (params: { packageDir: string; defaultFileName?: string; password?: string }) =>
     ipcRenderer.invoke('package:export-share-zip', params),
 
-  importShareablePackage: (params: { projectsDir: string }) =>
-    ipcRenderer.invoke('package:import-share', params),
+  importShareablePackage: (params: {
+    projectsDir: string;
+    sourceFilePath?: string;
+    password?: string;
+  }) => ipcRenderer.invoke('package:import-share', params),
 
   getOverlayDllStatus: () => ipcRenderer.invoke('overlay:get-dll-status'),
 

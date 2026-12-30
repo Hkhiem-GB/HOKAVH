@@ -263,6 +263,7 @@ declare global {
     fileName: string;
     includesBatchInstaller: boolean;
     containsProxyDll: boolean;
+    isPasswordProtected?: boolean;
   };
 
   type ImportedPackageResult = {
@@ -278,6 +279,9 @@ declare global {
     builtAt: string;
     containsProxyDll: boolean;
     importedFrom: string;
+    needsPassword?: boolean;
+    wrongPassword?: boolean;
+    usesAes?: boolean;
   };
 
   type OverlayDllStatus = {
@@ -349,9 +353,12 @@ declare global {
       exportShareableZip: (params: {
         packageDir: string;
         defaultFileName?: string;
+        password?: string;
       }) => Promise<ShareZipExportResult | null>;
       importShareablePackage: (params: {
         projectsDir: string;
+        sourceFilePath?: string;
+        password?: string;
       }) => Promise<ImportedPackageResult | null>;
       getOverlayDllStatus: () => Promise<OverlayDllStatus>;
       installLocalizationPackage: (params: {

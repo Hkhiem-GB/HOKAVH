@@ -1,5 +1,6 @@
-import { mkdir, open, stat } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { dirname, join, relative } from 'node:path';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 
 export type ZipCentralEntry = {
@@ -381,4 +382,339 @@ export async function patchZipEntries(
   }
 
   return patchedCount;
+}
+
+class ZipCryptoState {
+  private key0 = 0x12345678;
+  private key1 = 0x23456789;
+  private key2 = 0x34567890;
+
+  constructor(passwordBytes: Buffer) {
+    for (let i = 0; i < passwordBytes.length; i += 1) {
+      this.updateKeys(passwordBytes[i]!);
+    }
+  }
+
+  private updateKeys(byteVal: number): void {
+    this.key0 = (CRC32_TABLE[(this.key0 ^ byteVal) & 0xff]! ^ (this.key0 >>> 8)) >>> 0;
+    this.key1 = (Math.imul((this.key1 + (this.key0 & 0xff)) >>> 0, 134775813) + 1) >>> 0;
+    this.key2 = (CRC32_TABLE[(this.key2 ^ (this.key1 >>> 24)) & 0xff]! ^ (this.key2 >>> 8)) >>> 0;
+  }
+
+  private streamByte(): number {
+    const temp = (this.key2 | 2) & 0xffff;
+    return (Math.imul(temp, temp ^ 1) >>> 8) & 0xff;
+  }
+
+  encryptBuffer(plainCompressed: Buffer, crc32: number): Buffer {
+    const header = randomBytes(12);
+    header[11] = (crc32 >>> 24) & 0xff;
+
+    const totalLen = 12 + plainCompressed.length;
+    const out = Buffer.allocUnsafe(totalLen);
+    for (let i = 0; i < 12; i += 1) {
+      const p = header[i]!;
+      out[i] = p ^ this.streamByte();
+      this.updateKeys(p);
+    }
+    for (let i = 0; i < plainCompressed.length; i += 1) {
+      const p = plainCompressed[i]!;
+      out[12 + i] = p ^ this.streamByte();
+      this.updateKeys(p);
+    }
+    return out;
+  }
+
+  decryptBuffer(encrypted: Buffer, crc32: number): Buffer | null {
+    if (encrypted.length < 12) return null;
+    let lastHeaderByte = 0;
+    for (let i = 0; i < 12; i += 1) {
+      const plain = encrypted[i]! ^ this.streamByte();
+      this.updateKeys(plain);
+      lastHeaderByte = plain;
+    }
+    const expectedCheck = (crc32 >>> 24) & 0xff;
+    if (lastHeaderByte !== expectedCheck) {
+      return null;
+    }
+
+    const out = Buffer.allocUnsafe(encrypted.length - 12);
+    for (let i = 12; i < encrypted.length; i += 1) {
+      const plain = encrypted[i]! ^ this.streamByte();
+      this.updateKeys(plain);
+      out[i - 12] = plain;
+    }
+    return out;
+  }
+}
+
+function toDosDateTime(date: Date): { dosTime: number; dosDate: number } {
+  const year = Math.max(1980, date.getFullYear());
+  const dosTime =
+    ((date.getHours() & 0x1f) << 11) |
+    ((date.getMinutes() & 0x3f) << 5) |
+    ((date.getSeconds() >> 1) & 0x1f);
+  const dosDate =
+    (((year - 1980) & 0x7f) << 9) |
+    (((date.getMonth() + 1) & 0x0f) << 5) |
+    (date.getDate() & 0x1f);
+  return { dosTime, dosDate };
+}
+
+async function collectDirectoryFiles(rootDir: string): Promise<Array<{ fullPath: string; relPath: string }>> {
+  const out: Array<{ fullPath: string; relPath: string }> = [];
+  const walk = async (dir: string): Promise<void> => {
+    const items = await readdir(dir, { withFileTypes: true });
+    for (const item of items) {
+      const fullPath = join(dir, item.name);
+      if (item.isDirectory()) {
+        await walk(fullPath);
+      } else if (item.isFile()) {
+        out.push({
+          fullPath,
+          relPath: relative(rootDir, fullPath).replace(/\\/g, '/'),
+        });
+      }
+    }
+  };
+  await walk(rootDir);
+  return out;
+}
+
+export async function createZipFromDirectory(params: {
+  sourceDir: string;
+  targetZipPath: string;
+  password?: string;
+}): Promise<void> {
+  const files = await collectDirectoryFiles(params.sourceDir);
+  const password = params.password ?? '';
+  const passwordBytes = password ? Buffer.from(password, 'utf8') : null;
+
+  await mkdir(dirname(params.targetZipPath), { recursive: true });
+  const dstHandle = await open(params.targetZipPath, 'w');
+
+  try {
+    let writeOffset = 0;
+    const centralRecords: Array<{
+      nameBuf: Buffer;
+      flags: number;
+      method: number;
+      dosTime: number;
+      dosDate: number;
+      crc: number;
+      compressedSize: number;
+      uncompressedSize: number;
+      localOffset: number;
+    }> = [];
+
+    for (const file of files) {
+      const fileStat = await stat(file.fullPath);
+      const rawBuf = await readFile(file.fullPath);
+      const crc = computeCrc32(rawBuf);
+      const { dosTime, dosDate } = toDosDateTime(fileStat.mtime);
+
+      const deflated = rawBuf.length > 0 ? deflateRawSync(rawBuf) : Buffer.alloc(0);
+      const useDeflate = rawBuf.length > 0 && deflated.length < rawBuf.length;
+      const method = useDeflate ? 8 : 0;
+      const compressedPayload = useDeflate ? deflated : rawBuf;
+
+      let flags = 0x0800; // UTF-8 file name
+      let payloadBuf: Buffer = compressedPayload;
+      if (passwordBytes) {
+        flags |= 0x0001; // Traditional PKZIP ZipCrypto encryption
+        const cryptoState = new ZipCryptoState(passwordBytes);
+        payloadBuf = cryptoState.encryptBuffer(compressedPayload, crc);
+      }
+
+      const nameBuf = Buffer.from(file.relPath, 'utf8');
+      const lfh = Buffer.alloc(30 + nameBuf.length);
+      lfh.writeUInt32LE(0x04034b50, 0);
+      lfh.writeUInt16LE(20, 4);
+      lfh.writeUInt16LE(flags, 6);
+      lfh.writeUInt16LE(method, 8);
+      lfh.writeUInt16LE(dosTime, 10);
+      lfh.writeUInt16LE(dosDate, 12);
+      lfh.writeUInt32LE(crc, 14);
+      lfh.writeUInt32LE(payloadBuf.length, 18);
+      lfh.writeUInt32LE(rawBuf.length, 22);
+      lfh.writeUInt16LE(nameBuf.length, 26);
+      lfh.writeUInt16LE(0, 28);
+      nameBuf.copy(lfh, 30);
+
+      const localOffset = writeOffset;
+      await dstHandle.write(lfh, 0, lfh.length, writeOffset);
+      writeOffset += lfh.length;
+
+      if (payloadBuf.length > 0) {
+        await dstHandle.write(payloadBuf, 0, payloadBuf.length, writeOffset);
+        writeOffset += payloadBuf.length;
+      }
+
+      centralRecords.push({
+        nameBuf,
+        flags,
+        method,
+        dosTime,
+        dosDate,
+        crc,
+        compressedSize: payloadBuf.length,
+        uncompressedSize: rawBuf.length,
+        localOffset,
+      });
+    }
+
+    const cdStart = writeOffset;
+    const cdChunks: Buffer[] = [];
+    for (const rec of centralRecords) {
+      const cd = Buffer.alloc(46 + rec.nameBuf.length);
+      cd.writeUInt32LE(0x02014b50, 0);
+      cd.writeUInt16LE(20, 4);
+      cd.writeUInt16LE(20, 6);
+      cd.writeUInt16LE(rec.flags, 8);
+      cd.writeUInt16LE(rec.method, 10);
+      cd.writeUInt16LE(rec.dosTime, 12);
+      cd.writeUInt16LE(rec.dosDate, 14);
+      cd.writeUInt32LE(rec.crc, 16);
+      cd.writeUInt32LE(rec.compressedSize, 20);
+      cd.writeUInt32LE(rec.uncompressedSize, 24);
+      cd.writeUInt16LE(rec.nameBuf.length, 28);
+      cd.writeUInt16LE(0, 30);
+      cd.writeUInt16LE(0, 32);
+      cd.writeUInt16LE(0, 34);
+      cd.writeUInt16LE(0, 36);
+      cd.writeUInt32LE(0, 38);
+      cd.writeUInt32LE(rec.localOffset, 42);
+      rec.nameBuf.copy(cd, 46);
+      cdChunks.push(cd);
+    }
+
+    const cdCombined = Buffer.concat(cdChunks);
+    if (cdCombined.length > 0) {
+      await dstHandle.write(cdCombined, 0, cdCombined.length, cdStart);
+    }
+
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(0, 4);
+    eocd.writeUInt16LE(0, 6);
+    eocd.writeUInt16LE(centralRecords.length, 8);
+    eocd.writeUInt16LE(centralRecords.length, 10);
+    eocd.writeUInt32LE(cdCombined.length, 12);
+    eocd.writeUInt32LE(cdStart, 16);
+    eocd.writeUInt16LE(0, 20);
+    await dstHandle.write(eocd, 0, eocd.length, cdStart + cdCombined.length);
+  } finally {
+    await dstHandle.close().catch(() => undefined);
+  }
+}
+
+export async function inspectZipEncryption(zipPath: string): Promise<{
+  isZip: boolean;
+  isEncrypted: boolean;
+  usesAes: boolean;
+}> {
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    const fileStat = await stat(zipPath);
+    if (!fileStat.isFile()) return { isZip: false, isEncrypted: false, usesAes: false };
+    handle = await open(zipPath, 'r');
+    const entries = await readCentralDirectory(handle, fileStat.size);
+    if (entries.length === 0) return { isZip: false, isEncrypted: false, usesAes: false };
+    const encryptedEntries = entries.filter((e) => (e.flags & 0x0001) !== 0);
+    const usesAes = encryptedEntries.some((e) => e.compressionMethod === 99);
+    return {
+      isZip: true,
+      isEncrypted: encryptedEntries.length > 0,
+      usesAes,
+    };
+  } catch {
+    return { isZip: false, isEncrypted: false, usesAes: false };
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+export async function extractZipWithPassword(params: {
+  zipPath: string;
+  destDir: string;
+  password?: string;
+}): Promise<{ needsPassword?: boolean; wrongPassword?: boolean; usesAes?: boolean }> {
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    const fileStat = await stat(params.zipPath);
+    if (!fileStat.isFile()) {
+      throw new Error('Tệp .zip không tồn tại.');
+    }
+    handle = await open(params.zipPath, 'r');
+    const entries = await readCentralDirectory(handle, fileStat.size);
+    if (entries.length === 0) {
+      throw new Error('Tệp không đúng định dạng ZIP hợp lệ.');
+    }
+
+    const encryptedEntries = entries.filter((e) => (e.flags & 0x0001) !== 0);
+    if (encryptedEntries.some((e) => e.compressionMethod === 99)) {
+      return { needsPassword: true, usesAes: true };
+    }
+    if (encryptedEntries.length > 0 && !params.password) {
+      return { needsPassword: true };
+    }
+
+    const passwordBytes = params.password ? Buffer.from(params.password, 'utf8') : null;
+    await mkdir(params.destDir, { recursive: true });
+
+    for (const entry of entries) {
+      const normalizedName = entry.fileName.replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!normalizedName || normalizedName.split('/').includes('..')) {
+        continue;
+      }
+      if (normalizedName.endsWith('/')) {
+        await mkdir(join(params.destDir, normalizedName), { recursive: true });
+        continue;
+      }
+
+      const lfh = Buffer.alloc(30);
+      await handle.read(lfh, 0, 30, entry.localHeaderOffset);
+      if (lfh.readUInt32LE(0) !== 0x04034b50) continue;
+      const fnLen = lfh.readUInt16LE(26);
+      const exLen = lfh.readUInt16LE(28);
+      const dataStart = entry.localHeaderOffset + 30 + fnLen + exLen;
+
+      let rawBuf: Buffer = Buffer.alloc(entry.compressedSize);
+      if (entry.compressedSize > 0) {
+        await handle.read(rawBuf, 0, entry.compressedSize, dataStart);
+      }
+
+      if ((entry.flags & 0x0001) !== 0) {
+        if (!passwordBytes) return { needsPassword: true };
+        const cryptoState = new ZipCryptoState(passwordBytes);
+        const decrypted = cryptoState.decryptBuffer(rawBuf, entry.crc32);
+        if (!decrypted) {
+          return { wrongPassword: true };
+        }
+        rawBuf = decrypted;
+      }
+
+      let finalBuf: Buffer;
+      try {
+        finalBuf = entry.compressionMethod === 0 ? rawBuf : inflateRawSync(rawBuf);
+      } catch {
+        if ((entry.flags & 0x0001) !== 0) {
+          return { wrongPassword: true };
+        }
+        throw new Error(`Không thể giải nén tệp "${entry.fileName}" trong file .zip.`);
+      }
+
+      if ((entry.flags & 0x0001) !== 0 && computeCrc32(finalBuf) !== entry.crc32) {
+        return { wrongPassword: true };
+      }
+
+      const outPath = join(params.destDir, normalizedName);
+      await mkdir(dirname(outPath), { recursive: true });
+      await writeFile(outPath, finalBuf);
+    }
+
+    return {};
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
 }

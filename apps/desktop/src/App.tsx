@@ -1259,12 +1259,29 @@ function App() {
     );
   };
 
-  const handleImportShareablePackage = async (): Promise<BuiltPackageRecord | null> => {
+  const handleImportShareablePackage = async (options?: {
+    sourceFilePath?: string;
+    password?: string;
+  }): Promise<{
+    record?: BuiltPackageRecord;
+    needsPassword?: boolean;
+    wrongPassword?: boolean;
+    sourceFilePath?: string;
+  } | null> => {
     if (!window.hokavh?.importShareablePackage) return null;
     const imported = await window.hokavh.importShareablePackage({
       projectsDir: settings.projectsDir,
+      ...(options?.sourceFilePath ? { sourceFilePath: options.sourceFilePath } : {}),
+      ...(options?.password ? { password: options.password } : {}),
     });
     if (!imported) return null;
+    if (imported.needsPassword) {
+      return {
+        needsPassword: true,
+        wrongPassword: imported.wrongPassword,
+        sourceFilePath: imported.importedFrom,
+      };
+    }
 
     const normalizeName = (value: string) =>
       value.toLowerCase().replace(/[^a-z0-9]+/gi, '').trim();
@@ -1289,7 +1306,7 @@ function App() {
     };
 
     handlePackageBuilt(record);
-    return record;
+    return { record };
   };
 
   const handleInstallBuiltPackage = async (

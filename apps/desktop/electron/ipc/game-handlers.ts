@@ -246,7 +246,7 @@ export function registerGameHandlers(getMainWindow: () => BrowserWindow | null):
     'package:export-share-zip',
     async (
       _event,
-      params: { packageDir: string; defaultFileName?: string },
+      params: { packageDir: string; defaultFileName?: string; password?: string },
     ) => {
       const mainWindow = getMainWindow();
       if (!mainWindow) {
@@ -271,38 +271,46 @@ export function registerGameHandlers(getMainWindow: () => BrowserWindow | null):
       return exportShareableZip({
         packageDir: params.packageDir,
         targetZipPath: saveResult.filePath,
+        password: params.password,
       });
     },
   );
 
   ipcMain.handle(
     'package:import-share',
-    async (_event, params: { projectsDir: string }) => {
+    async (
+      _event,
+      params: { projectsDir: string; sourceFilePath?: string; password?: string },
+    ) => {
       const mainWindow = getMainWindow();
       if (!mainWindow) {
         throw new Error('Cửa sổ HOKAVH chưa sẵn sàng.');
       }
 
-      const openResult = await dialog.showOpenDialog(mainWindow, {
-        title: 'Chọn gói Việt hóa chia sẻ (.zip hoặc hokapack-manifest.json)',
-        buttonLabel: 'Nhập gói Việt hóa',
-        filters: [
-          { name: 'Gói chia sẻ HOKAVH', extensions: ['zip', 'hokapack', 'json'] },
-          { name: 'Tất cả tệp', extensions: ['*'] },
-        ],
-        properties: ['openFile'],
-      });
+      let selectedFile = params.sourceFilePath?.trim();
+      if (!selectedFile) {
+        const openResult = await dialog.showOpenDialog(mainWindow, {
+          title: 'Chọn gói Việt hóa chia sẻ (.zip hoặc hokapack-manifest.json)',
+          buttonLabel: 'Nhập gói Việt hóa',
+          filters: [
+            { name: 'Gói chia sẻ HOKAVH', extensions: ['zip', 'hokapack', 'json'] },
+            { name: 'Tất cả tệp', extensions: ['*'] },
+          ],
+          properties: ['openFile'],
+        });
 
-      if (openResult.canceled || openResult.filePaths.length === 0) {
-        return null;
+        if (openResult.canceled || openResult.filePaths.length === 0) {
+          return null;
+        }
+        selectedFile = openResult.filePaths[0];
       }
 
-      const selectedFile = openResult.filePaths[0];
       if (!selectedFile) return null;
 
       return importShareablePackage({
         sourceFilePath: selectedFile,
         projectsDir: params.projectsDir,
+        password: params.password,
       });
     },
   );
