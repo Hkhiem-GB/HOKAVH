@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from 'react';
 import { Badge, Button, Card, PageHeader, Select } from '../../components/ui';
 import { ProjectBanner } from '../../components/ui/ProjectBanner';
 import { AI_PROVIDERS, TRANSLATION_STYLES } from '../../data/translation-styles';
+import { resolveVietnameseLanguageName } from '../../utils/language-names';
 import {
   buildNeighborContextMap,
   buildSampleEntriesForBrief,
@@ -43,7 +44,7 @@ type TranslationEditorPageProps = {
   onGoToExtraction: () => void;
 };
 
-type EditorFilter = 'all' | TranslationLineStatus;
+type EditorFilter = 'all' | TranslationLineStatus | 'same-as-source';
 
 const statusLabel: Record<
   TranslationLineStatus,
@@ -92,10 +93,49 @@ export default function TranslationEditorPage({
     [entries, activeProject],
   );
 
+  const sameAsSourceEntries = useMemo(
+    () =>
+      projectEntries.filter(
+        (item) =>
+          item.status === 'translated' &&
+          item.target.trim().length > 0 &&
+          item.target.trim().toLowerCase() === item.source.trim().toLowerCase() &&
+          /[A-Za-z\u00C0-\u1EF9\u0400-\u04FF\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/.test(
+            item.source,
+          ),
+      ),
+    [projectEntries],
+  );
+
+  const fixableLanguageEntries = useMemo(() => {
+    const out: Array<{ id: string; source: string; target: string }> = [];
+    for (const item of projectEntries) {
+      if (item.status === 'skipped') continue;
+      if (item.target.trim().toLowerCase() === 'tiếng việt') continue;
+      const viName = resolveVietnameseLanguageName(item.source, item.context, item.file);
+      if (
+        viName &&
+        (item.status === 'untranslated' ||
+          !item.target.trim() ||
+          item.target.trim().toLowerCase() === item.source.trim().toLowerCase())
+      ) {
+        out.push({ id: item.id, source: item.source, target: viName });
+      }
+    }
+    return out;
+  }, [projectEntries]);
+
   const filteredEntries = useMemo(() => {
     const keyword = search.trim().toLowerCase();
     return projectEntries.filter((entry) => {
-      const matchesStatus = filter === 'all' || entry.status === filter;
+      const matchesStatus =
+        filter === 'all'
+          ? true
+          : filter === 'same-as-source'
+            ? entry.status === 'translated' &&
+              entry.target.trim().length > 0 &&
+              entry.target.trim().toLowerCase() === entry.source.trim().toLowerCase()
+            : entry.status === filter;
       const matchesKeyword =
         !keyword ||
         entry.source.toLowerCase().includes(keyword) ||
@@ -409,6 +449,33 @@ export default function TranslationEditorPage({
     }
   };
 
+  const handleApplyVietnameseLanguageNames = () => {
+    if (fixableLanguageEntries.length === 0) return;
+    onApplyBatchTranslations(
+      fixableLanguageEntries.map((item) => ({ id: item.id, target: item.target })),
+    );
+    setAiError('');
+    setAiMessage(
+      `Đã chuyển ${fixableLanguageEntries.length} tên ngôn ngữ (vd: ${fixableLanguageEntries
+        .slice(0, 3)
+        .map((x) => `${x.source} → ${x.target}`)
+        .join(', ')}) sang tiếng Việt.`,
+    );
+  };
+
+  const handleRetranslateSameAsSource = async () => {
+    if (!activeProject || sameAsSourceEntries.length === 0) return;
+    setIsTranslatingBatch(true);
+    try {
+      const chunk = sameAsSourceEntries.slice(0, 25);
+      await runAITranslation(chunk);
+    } catch (error) {
+      setAiError(error instanceof Error ? error.message : 'Không thể gọi API dịch thuật AI.');
+    } finally {
+      setIsTranslatingBatch(false);
+    }
+  };
+
   return (
     <div className="workspace-page">
       <PageHeader
@@ -558,6 +625,31 @@ export default function TranslationEditorPage({
             </Card>
           </div>
 
+          {fixableLanguageEntries.length > 0 && (
+            <div
+              className="workspace-notice"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                flexWrap: 'wrap',
+              }}
+            >
+              <span>
+                Phát hiện <strong>{fixableLanguageEntries.length}</strong> tên ngôn ngữ (vd:{' '}
+                {fixableLanguageEntries
+                  .slice(0, 3)
+                  .map((x) => x.source)
+                  .join(', ')}
+                ) vẫn còn ở tiếng nước ngoài.
+              </span>
+              <Button variant="primary" size="sm" onClick={handleApplyVietnameseLanguageNames}>
+                Dịch hết tên ngôn ngữ sang Tiếng Việt ({fixableLanguageEntries.length})
+              </Button>
+            </div>
+          )}
+
           <div className="workspace-toolbar">
             <input
               type="search"
@@ -580,6 +672,14 @@ export default function TranslationEditorPage({
                     label: `Chưa dịch (${untranslatedEntries.length})`,
                   },
                   { value: 'translated', label: `Đã dịch (${translatedCount})` },
+                  ...(sameAsSourceEntries.length > 0
+                    ? [
+                        {
+                          value: 'same-as-source' as const,
+                          label: `Còn nguyên gốc (${sameAsSourceEntries.length})`,
+                        },
+                      ]
+                    : []),
                   { value: 'needs-review', label: `Cần xem lại (${reviewCount})` },
                   { value: 'skipped', label: `Bỏ qua (${skippedCount})` },
                 ] as const
@@ -596,6 +696,19 @@ export default function TranslationEditorPage({
                   {tab.label}
                 </button>
               ))}
+              {activeProject.translationMode === 'ai' &&
+                filter === 'same-as-source' &&
+                sameAsSourceEntries.length > 0 && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    loading={isTranslatingBatch}
+                    disabled={!resolvedModel || isTranslatingAll}
+                    onClick={() => void handleRetranslateSameAsSource()}
+                  >
+                    AI dịch lại ({Math.min(sameAsSourceEntries.length, 25)} dòng)
+                  </Button>
+                )}
             </div>
           </div>
 

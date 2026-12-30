@@ -15,6 +15,7 @@ import type {
 } from './ai-prompt-builder';
 import { getEnvConfig } from './env';
 import { getGoogleAccountStatus, getValidGoogleAccessToken } from './google-auth';
+import { resolveVietnameseLanguageName } from '../../src/utils/language-names';
 
 export {
   buildSystemPrompt,
@@ -418,10 +419,23 @@ export async function translateEntriesWithAI(
     provider: req.provider,
     model: activeModel,
     results: req.entries
-      .filter((entry) => collected.has(entry.id))
-      .map((entry) => ({
-        id: entry.id,
-        target: collected.get(entry.id) ?? '',
-      })),
+      .map((entry) => {
+        const rawTarget = (collected.get(entry.id) ?? '').trim();
+        const viLangName = resolveVietnameseLanguageName(
+          entry.source,
+          entry.context,
+          entry.file,
+        );
+        if (
+          viLangName &&
+          (!rawTarget || rawTarget.toLowerCase() === entry.source.trim().toLowerCase())
+        ) {
+          return { id: entry.id, target: viLangName };
+        }
+        return collected.has(entry.id)
+          ? { id: entry.id, target: collected.get(entry.id) ?? '' }
+          : null;
+      })
+      .filter((item): item is TranslatedItemResult => item !== null),
   };
 }

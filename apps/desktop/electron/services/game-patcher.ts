@@ -175,20 +175,27 @@ export function getOverlayDllStatus(): OverlayDllStatus {
   };
 }
 
+function isSafeMainTitleCreditTarget(entry: PackEntryInput): boolean {
+  const ctx = entry.context.toLowerCase();
+  const src = entry.source.trim();
+  if (
+    /\b(setting|settings|option|options|audio|sound|music|video|graphic|graphics|display|control|controls|keybind|language|locale|volume|hud|popup|dialog|dialogue|subtitle|tooltip|button|btn|tab|label|panel|chapter|quest|item|skill)\b/i.test(
+      ctx,
+    )
+  ) {
+    return false;
+  }
+  return (
+    /(?:^|\b)(?:gametitle|main_?title|press_?any_?key|menu chính)(?:$|\b)/i.test(ctx) ||
+    /^(?:press any key|click to start|tap to start|press start)\b/i.test(src)
+  );
+}
+
 function appendCreditIfTitleEntry(
   entry: PackEntryInput,
   creditText: string,
 ): string {
-  const ctx = entry.context.toLowerCase();
-  const src = entry.source.trim();
-  const isTitleTarget =
-    ctx.includes('title') ||
-    ctx.includes('copyright') ||
-    ctx.includes('system') ||
-    ctx.includes('menu chính') ||
-    /^(press any key|click to start|tap to start|copyright|©)/i.test(src);
-
-  if (!isTitleTarget) return entry.target;
+  if (!isSafeMainTitleCreditTarget(entry)) return entry.target;
   if (entry.target.includes(creditText)) return entry.target;
   return `${entry.target} · ${creditText}`;
 }
@@ -1286,12 +1293,18 @@ export async function buildLocalizationPackage(
 
   const effectiveCreditText =
     (input.creditsText || 'Việt hóa bởi HOKAVH').trim() || 'Việt hóa bởi HOKAVH';
+  let titleCreditAttached = false;
   const preparedEntries =
-    input.appendTitleCredit !== false
-      ? translatedEntries.map((entry) => ({
-          ...entry,
-          target: appendCreditIfTitleEntry(entry, effectiveCreditText),
-        }))
+    input.appendTitleCredit === true
+      ? translatedEntries.map((entry) => {
+          if (titleCreditAttached) return entry;
+          const nextTarget = appendCreditIfTitleEntry(entry, effectiveCreditText);
+          if (nextTarget !== entry.target) {
+            titleCreditAttached = true;
+            return { ...entry, target: nextTarget };
+          }
+          return entry;
+        })
       : translatedEntries;
 
   if (input.engine === 'Ren’Py') {

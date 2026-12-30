@@ -19,6 +19,8 @@ import {
   parseUnityAssetsFile,
   scanUnityMonoBehaviourStrings,
 } from '../electron/services/unity-assets';
+import { buildSystemPrompt } from '../electron/services/ai-prompt-builder';
+import { resolveVietnameseLanguageName } from '../src/utils/language-names';
 
 const pad4 = (n: number): number => (n + 3) & ~3;
 
@@ -512,4 +514,83 @@ test('scanUnityMonoBehaviourStrings filters internal Unity engine scripts such a
   const texts = found.map((f) => f.text);
   assert.ok(!texts.includes('Navigate Around UI'));
   assert.ok(texts.includes('Press E to inspect the altar.'));
+});
+
+test('resolveVietnameseLanguageName and AI prompt enforce Vietnamese translation for native language autonyms', () => {
+  assert.equal(resolveVietnameseLanguageName('한국어', 'I2 [language/korean]'), 'Tiếng Hàn');
+  assert.equal(resolveVietnameseLanguageName('Polski', 'I2 [language/polish]'), 'Tiếng Ba Lan');
+  assert.equal(resolveVietnameseLanguageName('Українська', 'I2 [language/ukrainian]'), 'Tiếng Ukraina');
+  assert.equal(resolveVietnameseLanguageName('English', 'I2 [language/english]'), 'Tiếng Anh');
+  assert.equal(resolveVietnameseLanguageName('Polish', 'item/upgrade_sword', 'items.json'), null);
+
+  const prompt = buildSystemPrompt({
+    provider: 'gemini',
+    model: 'gemini-3.5-flash-lite',
+    sourceLanguage: 'Tiếng Anh',
+    targetLanguage: 'Tiếng Việt',
+    styleName: 'Tự nhiên',
+    gameName: 'Invokyr',
+    entries: [],
+    glossary: [],
+  });
+  assert.match(prompt, /BẮT BUỘC dịch TẤT CẢ tên ngôn ngữ sang tiếng Việt/);
+  assert.match(prompt, /한국어/);
+});
+
+test('buildLocalizationPackage does not append HOKAVH credits to settings or title strings by default', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hokavh-no-credit-spam-'));
+  try {
+    const locDir = join(dir, 'locales');
+    const projectsDir = join(dir, 'projects');
+    await mkdir(locDir, { recursive: true });
+    await mkdir(projectsDir, { recursive: true });
+
+    await writeFile(
+      join(locDir, 'en.json'),
+      JSON.stringify({
+        settings: { title: 'Audio Settings', system: 'System Options' },
+        main: { copyright: 'Copyright 2026 Studio' },
+      }),
+      'utf8',
+    );
+
+    const extracted = await extractGameText({
+      gamePath: dir,
+      engine: 'Khác',
+      scope: { dialogue: true, uiAndMenu: true, itemsAndSkills: true, systemNotes: true },
+      skipEmptyOrNumeric: true,
+    });
+
+    const mapTarget = (src: string) => {
+      if (src === 'Audio Settings') return 'Cài đặt âm thanh';
+      if (src === 'System Options') return 'Tùy chọn hệ thống';
+      return 'Bản quyền 2026 Studio';
+    };
+
+    const pkg = await buildLocalizationPackage({
+      projectId: 'p-nocredit',
+      projectName: 'No Credit Spam Test',
+      gameName: 'NoSpamGame',
+      gamePath: dir,
+      engine: 'Khác',
+      platform: 'Bản rời (DRM-Free)',
+      version: '1.0.0',
+      releaseNotes: 'test',
+      preferSafeMod: true,
+      useDirectXOverlay: false,
+      creditsText: 'Việt hóa bởi HOKAVH',
+      projectsDir,
+      fontName: 'Segoe UI',
+      entries: extracted.entries.map((e) => ({ ...e, target: mapTarget(e.source) })),
+    });
+
+    const patchedJson = JSON.parse(
+      await readFile(join(pkg.packageDir, 'payload', 'locales', 'en.json'), 'utf8'),
+    ) as { settings: { title: string; system: string }; main: { copyright: string } };
+    assert.equal(patchedJson.settings.title, 'Cài đặt âm thanh');
+    assert.equal(patchedJson.settings.system, 'Tùy chọn hệ thống');
+    assert.equal(patchedJson.main.copyright, 'Bản quyền 2026 Studio');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

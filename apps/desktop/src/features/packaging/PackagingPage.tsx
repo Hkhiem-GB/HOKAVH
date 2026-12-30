@@ -46,7 +46,7 @@ export default function PackagingPage({
   const [preferSafeMod, setPreferSafeMod] = useState(settings.preferModPatchMode);
   const [addAndSelectVietnamese, setAddAndSelectVietnamese] = useState(true);
   const [showCreditsBanner, setShowCreditsBanner] = useState(true);
-  const [appendTitleCredit, setAppendTitleCredit] = useState(true);
+  const [appendTitleCredit, setAppendTitleCredit] = useState(false);
   const [useDirectXOverlay, setUseDirectXOverlay] = useState(true);
   const [overlayProxyName, setOverlayProxyName] = useState<'version.dll' | 'dxgi.dll'>(
     'version.dll',
@@ -552,11 +552,11 @@ export default function PackagingPage({
                     />
                     <div>
                       <strong>
-                        Hiển thị dòng giới thiệu ở màn hình khởi động & màn hình chính
+                        Hiển thị dòng giới thiệu trên Overlay (màn hình khởi động & góc màn hình chính)
                       </strong>
                       <p>
-                        Tự động hiện ở lúc khởi động và góc màn hình chính trên Ren’Py / RPG Maker
-                        hoặc qua Overlay DirectX.
+                        Hiện nhẹ trên Overlay DirectX / lớp phủ Ren’Py · RPG Maker, không làm bẩn
+                        chuỗi cài đặt hay lời thoại của game.
                       </p>
                     </div>
                   </label>
@@ -570,10 +570,10 @@ export default function PackagingPage({
                       onChange={(event) => setAppendTitleCredit(event.target.checked)}
                     />
                     <div>
-                      <strong>Gắn vào chuỗi tiêu đề / màn hình chính (không cần DLL)</strong>
+                      <strong>Chèn thêm vào chuỗi tiêu đề màn hình chính (Tắt mặc định)</strong>
                       <p>
-                        Tự nối dòng giới thiệu vào chuỗi tiêu đề, Copyright hoặc Press Any Key nếu
-                        tệp text hỗ trợ.
+                        Chỉ bật nếu game không dùng được Overlay — giới hạn tối đa 1 dòng ở màn hình
+                        chính, không gắn vào menu Cài đặt hay các văn bản khác.
                       </p>
                     </div>
                   </label>

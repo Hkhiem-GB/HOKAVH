@@ -1,8 +1,10 @@
 import type { TranslationEntry } from '../types/workspace';
+import { isLanguageEntryContext } from './language-names';
 
 export function isLanguageSelectorEntry(entry: TranslationEntry): boolean {
   return (
     entry.context.includes('[CHỌN NGÔN NGỮ]') ||
+    isLanguageEntryContext(entry.context, entry.file) ||
     /fallbackDisplayName|Preference\("language"\)|c2array.*language/i.test(entry.context)
   );
 }
