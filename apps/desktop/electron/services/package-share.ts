@@ -101,135 +101,504 @@ function buildReadmeTxt(manifest: PackageManifest, containsProxyDll: boolean): s
   return '\uFEFF' + lines.join('\r\n');
 }
 
-function buildInstallBatchScript(): string {
-  const psScript = [
-    "$ErrorActionPreference = 'Stop'",
-    "$pkg = ([Environment]::GetEnvironmentVariable('HOKAVH_PKG_DIR')).TrimEnd('\\')",
-    "$argGame = ([Environment]::GetEnvironmentVariable('HOKAVH_ARG_DIR')).Trim([char]34)",
-    "$manifestPath = Join-Path $pkg 'hokapack-manifest.json'",
-    "$payloadDir = Join-Path $pkg 'payload'",
-    "if (!(Test-Path -LiteralPath $manifestPath) -or !(Test-Path -LiteralPath $payloadDir)) { Write-Host '[LOI] Khong tim thay payload hoac hokapack-manifest.json. Hay giai nen het file zip truoc khi chay!' -ForegroundColor Red; exit 1 }",
-    "$manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json",
-    "Write-Host ('=== HOKAVH: Cai dat Viet hoa cho ' + $manifest.gameName + ' (v' + $manifest.version + ') ===') -ForegroundColor Cyan",
-    '$gameDir = $argGame',
-    "if ([string]::IsNullOrWhiteSpace($gameDir) -or !(Test-Path -LiteralPath $gameDir)) {",
-    '  try {',
-    '    Add-Type -AssemblyName System.Windows.Forms',
-    '    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog',
-    "    $dlg.Description = 'Chon thu muc cai dat goc cua game: ' + $manifest.gameName",
-    '    $dlg.ShowNewFolderButton = $false',
-    "    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $gameDir = $dlg.SelectedPath }",
-    '  } catch {}',
-    '}',
-    "if ([string]::IsNullOrWhiteSpace($gameDir)) { $gameDir = Read-Host 'Nhap duong dan thu muc cai dat game' }",
-    "if ([string]::IsNullOrWhiteSpace($gameDir) -or !(Test-Path -LiteralPath $gameDir)) { Write-Host 'Da huy hoac thu muc khong ton tai.' -ForegroundColor Yellow; exit 1 }",
-    "$hasProxy = $false",
-    "foreach ($f in $manifest.files) { if ($f.gameRelative -match '(^|[\\\\/])(version|dxgi)\\.dll$') { $hasProxy = $true } }",
-    'if ($hasProxy) {',
-    "  $acFound = Get-ChildItem -LiteralPath $gameDir -Recurse -Depth 2 -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(EasyAntiCheat|BattlEye|Start_Protected_Game\\.exe|vgc\\.exe|GameGuard|mhyprot)' } | Select-Object -First 1",
-    '  if ($acFound) {',
-    "    Write-Host ('[CHAN AN TOAN] Phat hien Anti-Cheat (' + $acFound.Name + ')! Khong the cai Proxy DLL DirectX de tranh bi khoa tai khoan.') -ForegroundColor Red",
-    '    exit 1',
-    '  }',
-    '}',
-    "$backupRoot = Join-Path $gameDir '.hokavh_manual_backup'",
-    "$backupFilesDir = Join-Path $backupRoot 'files'",
-    '$receiptItems = @()',
-    'foreach ($f in $manifest.files) {',
-    "  $rel = ($f.gameRelative -replace '/', '\\')",
-    "  $pkgRel = ($f.packageRelative -replace '/', '\\')",
-    '  $src = Join-Path $payloadDir $pkgRel',
-    '  $dst = Join-Path $gameDir $rel',
-    '  if (!(Test-Path -LiteralPath $src)) { continue }',
-    "  if ($f.mode -eq 'replace' -and (Test-Path -LiteralPath $dst)) {",
-    '    $bk = Join-Path $backupFilesDir $rel',
-    '    $bkParent = Split-Path -Parent $bk',
-    '    if (!(Test-Path -LiteralPath $bkParent)) { New-Item -ItemType Directory -Force -Path $bkParent | Out-Null }',
-    '    if (!(Test-Path -LiteralPath $bk)) { Copy-Item -LiteralPath $dst -Destination $bk -Force }',
-    '  }',
-    '  $dstParent = Split-Path -Parent $dst',
-    '  if (!(Test-Path -LiteralPath $dstParent)) { New-Item -ItemType Directory -Force -Path $dstParent | Out-Null }',
-    '  Copy-Item -LiteralPath $src -Destination $dst -Force',
-    '  $receiptItems += [ordered]@{ gameRelative = $f.gameRelative; mode = $f.mode }',
-    '}',
-    "$receipt = [ordered]@{ installedAt = (Get-Date).ToString('o'); packageId = $manifest.packageId; packageName = $manifest.packageName; backupFolderPath = $backupRoot; installedFiles = $receiptItems }",
-    "$receiptPath = Join-Path $gameDir '.hokavh-installed.json'",
-    '($receipt | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $receiptPath -Encoding UTF8',
-    "Write-Host ('[THANH CONG] Da cai ' + $receiptItems.Count + ' tep Viet hoa vao: ' + $gameDir) -ForegroundColor Green",
-    "Write-Host 'Khi can choi Multiplayer, hay chay Go_Viet_Hoa.bat de tra game ve nguyen ban.' -ForegroundColor Cyan",
-  ].join('; ');
+function buildShareBatchGuiScript(mode: 'install' | 'uninstall'): string {
+  const isInstall = mode === 'install';
+  const titleBarLabel = isInstall ? 'Cài đặt bản Việt hóa' : 'Gỡ bản Việt hóa';
+  const primaryBtnLabel = isInstall ? 'Cài đặt' : 'Gỡ Việt hóa';
+
+  const psScript = String.raw`$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+$scriptPath = [Environment]::GetEnvironmentVariable('HOKAVH_BAT_PATH')
+$rawPkg = [Environment]::GetEnvironmentVariable('HOKAVH_PKG_DIR')
+$pkg = if ($rawPkg) { $rawPkg.TrimEnd('\') } elseif ($scriptPath) { Split-Path -Parent $scriptPath } else { (Get-Location).Path }
+$rawArg = [Environment]::GetEnvironmentVariable('HOKAVH_ARG_DIR')
+$argGame = if ($rawArg) { $rawArg.Trim([char]34).Trim() } else { '' }
+$modeName = '${mode}'
+
+$manifestPath = Join-Path $pkg 'hokapack-manifest.json'
+$payloadDir = Join-Path $pkg 'payload'
+$manifest = $null
+
+if ($modeName -eq 'install') {
+  if (!(Test-Path -LiteralPath $manifestPath) -or !(Test-Path -LiteralPath $payloadDir)) {
+    [System.Windows.Forms.MessageBox]::Show(
+      "Không tìm thấy hokapack-manifest.json hoặc thư mục payload.$([Environment]::NewLine)Vui lòng giải nén TOÀN BỘ file .zip ra một thư mục trước khi mở Cai_Viet_Hoa.bat.",
+      'HOKAVH - Thiếu dữ liệu gói',
+      [System.Windows.Forms.MessageBoxButtons]::OK,
+      [System.Windows.Forms.MessageBoxIcon]::Error
+    ) | Out-Null
+    exit 1
+  }
+  $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+} elseif (Test-Path -LiteralPath $manifestPath) {
+  try { $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}
+}
+
+$gameTitle = if ($manifest -and $manifest.gameName) { [string]$manifest.gameName } else { 'Trò chơi PC' }
+$metaSummary = if ($manifest) {
+  "Phiên bản v$($manifest.version) · $($manifest.engine) · $($manifest.files.Count) tệp tài nguyên"
+} else {
+  'Khôi phục nguyên bản tệp gốc từ bản sao lưu .hokavh_manual_backup'
+}
+
+# --- Palette màu giao diện tối HOKAVH ---
+$bgForm = [System.Drawing.Color]::FromArgb(19, 22, 30)
+$bgHeader = [System.Drawing.Color]::FromArgb(24, 28, 38)
+$bgInput = [System.Drawing.Color]::FromArgb(13, 16, 23)
+$borderCol = [System.Drawing.Color]::FromArgb(47, 54, 72)
+$accentRed = [System.Drawing.Color]::FromArgb(229, 72, 77)
+$textMain = [System.Drawing.Color]::FromArgb(243, 244, 246)
+$textMuted = [System.Drawing.Color]::FromArgb(156, 163, 175)
+$btnGray = [System.Drawing.Color]::FromArgb(39, 45, 61)
+$btnGrayHover = [System.Drawing.Color]::FromArgb(54, 62, 84)
+$btnCancel = [System.Drawing.Color]::FromArgb(220, 38, 38)
+$btnCancelHover = [System.Drawing.Color]::FromArgb(239, 68, 68)
+$btnBlue = [System.Drawing.Color]::FromArgb(37, 99, 235)
+$btnBlueHover = [System.Drawing.Color]::FromArgb(59, 130, 246)
+$btnGreen = [System.Drawing.Color]::FromArgb(22, 163, 74)
+
+$form = New-Object System.Windows.Forms.Form
+$form.Text = "HOKAVH — ${titleBarLabel}"
+$form.Size = New-Object System.Drawing.Size(560, 272)
+$form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+$form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+$form.BackColor = $bgForm
+$form.ForeColor = $textMain
+$form.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
+$form.TopMost = $false
+
+$form.Add_Paint({
+  param($s, $e)
+  $g = $e.Graphics
+  $pen = New-Object System.Drawing.Pen($borderCol, 1)
+  $g.DrawRectangle($pen, 0, 0, $s.Width - 1, $s.Height - 1)
+  $pen.Dispose()
+  $brush = New-Object System.Drawing.SolidBrush($accentRed)
+  $g.FillRectangle($brush, 1, 1, $s.Width - 2, 3)
+  $brush.Dispose()
+})
+
+# Header kéo thả cửa sổ
+$headerPanel = New-Object System.Windows.Forms.Panel
+$headerPanel.Location = New-Object System.Drawing.Point(1, 4)
+$headerPanel.Size = New-Object System.Drawing.Size(558, 56)
+$headerPanel.BackColor = $bgHeader
+$form.Controls.Add($headerPanel)
+
+$script:dragging = $false
+$script:dragStart = [System.Drawing.Point]::Empty
+$onMouseDown = {
+  param($s, $e)
+  if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+    $script:dragging = $true
+    $script:dragStart = $e.Location
+  }
+}
+$onMouseMove = {
+  param($s, $e)
+  if ($script:dragging) {
+    $p = $form.PointToScreen($e.Location)
+    $form.Location = New-Object System.Drawing.Point(($p.X - $script:dragStart.X), ($p.Y - $script:dragStart.Y))
+  }
+}
+$onMouseUp = { $script:dragging = $false }
+$headerPanel.Add_MouseDown($onMouseDown)
+$headerPanel.Add_MouseMove($onMouseMove)
+$headerPanel.Add_MouseUp($onMouseUp)
+
+$badgeLbl = New-Object System.Windows.Forms.Label
+$badgeLbl.Text = 'HOKAVH'
+$badgeLbl.Location = New-Object System.Drawing.Point(18, 12)
+$badgeLbl.Size = New-Object System.Drawing.Size(66, 20)
+$badgeLbl.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+$badgeLbl.BackColor = $accentRed
+$badgeLbl.ForeColor = [System.Drawing.Color]::White
+$badgeLbl.Font = New-Object System.Drawing.Font('Segoe UI', 8, [System.Drawing.FontStyle]::Bold)
+$headerPanel.Controls.Add($badgeLbl)
+
+$titleLbl = New-Object System.Windows.Forms.Label
+$titleLbl.Text = "${titleBarLabel}: $gameTitle"
+$titleLbl.Location = New-Object System.Drawing.Point(94, 10)
+$titleLbl.Size = New-Object System.Drawing.Size(418, 22)
+$titleLbl.ForeColor = $textMain
+$titleLbl.Font = New-Object System.Drawing.Font('Segoe UI', 10.5, [System.Drawing.FontStyle]::Bold)
+$titleLbl.Add_MouseDown($onMouseDown)
+$titleLbl.Add_MouseMove($onMouseMove)
+$titleLbl.Add_MouseUp($onMouseUp)
+$headerPanel.Controls.Add($titleLbl)
+
+$subLbl = New-Object System.Windows.Forms.Label
+$subLbl.Text = $metaSummary
+$subLbl.Location = New-Object System.Drawing.Point(18, 35)
+$subLbl.Size = New-Object System.Drawing.Size(496, 17)
+$subLbl.ForeColor = $textMuted
+$subLbl.Font = New-Object System.Drawing.Font('Segoe UI', 8.5)
+$subLbl.Add_MouseDown($onMouseDown)
+$subLbl.Add_MouseMove($onMouseMove)
+$subLbl.Add_MouseUp($onMouseUp)
+$headerPanel.Controls.Add($subLbl)
+
+$closeBtn = New-Object System.Windows.Forms.Button
+$closeBtn.Text = '✕'
+$closeBtn.Location = New-Object System.Drawing.Point(520, 10)
+$closeBtn.Size = New-Object System.Drawing.Size(28, 26)
+$closeBtn.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$closeBtn.FlatAppearance.BorderSize = 0
+$closeBtn.BackColor = $bgHeader
+$closeBtn.ForeColor = $textMuted
+$closeBtn.Cursor = [System.Windows.Forms.Cursors]::Hand
+$closeBtn.Add_MouseEnter({ $closeBtn.ForeColor = [System.Drawing.Color]::White; $closeBtn.BackColor = $btnCancel })
+$closeBtn.Add_MouseLeave({ $closeBtn.ForeColor = $textMuted; $closeBtn.BackColor = $bgHeader })
+$closeBtn.Add_Click({ $script:cancelRequested = $true; $form.Close() })
+$headerPanel.Controls.Add($closeBtn)
+
+# Khối chọn đường dẫn thư mục game
+$pathLbl = New-Object System.Windows.Forms.Label
+$pathLbl.Text = 'Đường dẫn thư mục gốc của game (chứa tệp .exe):'
+$pathLbl.Location = New-Object System.Drawing.Point(20, 74)
+$pathLbl.Size = New-Object System.Drawing.Size(520, 19)
+$pathLbl.ForeColor = $textMuted
+$pathLbl.Font = New-Object System.Drawing.Font('Segoe UI', 8.8)
+$form.Controls.Add($pathLbl)
+
+$inputWrap = New-Object System.Windows.Forms.Panel
+$inputWrap.Location = New-Object System.Drawing.Point(20, 97)
+$inputWrap.Size = New-Object System.Drawing.Size(422, 34)
+$inputWrap.BackColor = $bgInput
+$inputWrap.Add_Paint({
+  param($s, $e)
+  $p = New-Object System.Drawing.Pen($borderCol, 1)
+  $e.Graphics.DrawRectangle($p, 0, 0, $s.Width - 1, $s.Height - 1)
+  $p.Dispose()
+})
+$form.Controls.Add($inputWrap)
+
+$txtPath = New-Object System.Windows.Forms.TextBox
+$txtPath.Location = New-Object System.Drawing.Point(10, 8)
+$txtPath.Size = New-Object System.Drawing.Size(402, 20)
+$txtPath.BorderStyle = [System.Windows.Forms.BorderStyle]::None
+$txtPath.BackColor = $bgInput
+$txtPath.ForeColor = $textMain
+$txtPath.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
+if ($argGame) {
+  $txtPath.Text = $argGame
+} elseif ($modeName -eq 'uninstall' -and (Test-Path -LiteralPath (Join-Path $pkg '.hokavh-installed.json'))) {
+  $txtPath.Text = $pkg
+}
+$inputWrap.Controls.Add($txtPath)
+
+$btnBrowse = New-Object System.Windows.Forms.Button
+$btnBrowse.Text = 'Browse...'
+$btnBrowse.Location = New-Object System.Drawing.Point(450, 97)
+$btnBrowse.Size = New-Object System.Drawing.Size(90, 34)
+$btnBrowse.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnBrowse.FlatAppearance.BorderColor = $borderCol
+$btnBrowse.FlatAppearance.BorderSize = 1
+$btnBrowse.BackColor = $btnGray
+$btnBrowse.ForeColor = $textMain
+$btnBrowse.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
+$btnBrowse.Cursor = [System.Windows.Forms.Cursors]::Hand
+$btnBrowse.Add_MouseEnter({ $btnBrowse.BackColor = $btnGrayHover })
+$btnBrowse.Add_MouseLeave({ $btnBrowse.BackColor = $btnGray })
+$form.Controls.Add($btnBrowse)
+
+# Thanh tiến trình tự vẽ (bo sắc nét theo theme tối)
+$script:progressPct = 0
+$script:progressColor = $btnBlue
+$progressBox = New-Object System.Windows.Forms.Panel
+$progressBox.Location = New-Object System.Drawing.Point(20, 152)
+$progressBox.Size = New-Object System.Drawing.Size(520, 26)
+$progressBox.BackColor = $bgInput
+$progressBox.Add_Paint({
+  param($s, $e)
+  $g = $e.Graphics
+  $p = New-Object System.Drawing.Pen($borderCol, 1)
+  $g.DrawRectangle($p, 0, 0, $s.Width - 1, $s.Height - 1)
+  $p.Dispose()
+  $pct = [Math]::Max(0, [Math]::Min(100, $script:progressPct))
+  if ($pct -gt 0) {
+    $fillW = [int][Math]::Round((($s.Width - 4) * $pct) / 100.0)
+    if ($fillW -gt 0) {
+      $b = New-Object System.Drawing.SolidBrush($script:progressColor)
+      $g.FillRectangle($b, 2, 2, $fillW, $s.Height - 4)
+      $b.Dispose()
+    }
+  }
+})
+$form.Controls.Add($progressBox)
+
+$pctLbl = New-Object System.Windows.Forms.Label
+$pctLbl.Text = '0%'
+$pctLbl.Location = New-Object System.Drawing.Point(20, 184)
+$pctLbl.Size = New-Object System.Drawing.Size(52, 20)
+$pctLbl.ForeColor = $textMain
+$pctLbl.Font = New-Object System.Drawing.Font('Segoe UI', 9.5, [System.Drawing.FontStyle]::Bold)
+$form.Controls.Add($pctLbl)
+
+$statusLbl = New-Object System.Windows.Forms.Label
+$statusLbl.Text = if ($modeName -eq 'install') { 'Chọn thư mục game rồi bấm Cài đặt.' } else { 'Chọn thư mục đã cài Việt hóa rồi bấm Gỡ Việt hóa.' }
+$statusLbl.Location = New-Object System.Drawing.Point(74, 185)
+$statusLbl.Size = New-Object System.Drawing.Size(466, 19)
+$statusLbl.ForeColor = $textMuted
+$statusLbl.Font = New-Object System.Drawing.Font('Segoe UI', 8.8)
+$form.Controls.Add($statusLbl)
+
+# Hai nút hành động Huỷ / Cài đặt (hoặc Gỡ Việt hóa)
+$btnCancelUI = New-Object System.Windows.Forms.Button
+$btnCancelUI.Text = 'Huỷ'
+$btnCancelUI.Location = New-Object System.Drawing.Point(344, 218)
+$btnCancelUI.Size = New-Object System.Drawing.Size(92, 36)
+$btnCancelUI.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnCancelUI.FlatAppearance.BorderSize = 0
+$btnCancelUI.BackColor = $btnCancel
+$btnCancelUI.ForeColor = [System.Drawing.Color]::White
+$btnCancelUI.Font = New-Object System.Drawing.Font('Segoe UI', 9.5, [System.Drawing.FontStyle]::Bold)
+$btnCancelUI.Cursor = [System.Windows.Forms.Cursors]::Hand
+$btnCancelUI.Add_MouseEnter({ $btnCancelUI.BackColor = $btnCancelHover })
+$btnCancelUI.Add_MouseLeave({ $btnCancelUI.BackColor = $btnCancel })
+$form.Controls.Add($btnCancelUI)
+
+$btnStart = New-Object System.Windows.Forms.Button
+$btnStart.Text = "${primaryBtnLabel}"
+$btnStart.Location = New-Object System.Drawing.Point(444, 218)
+$btnStart.Size = New-Object System.Drawing.Size(96, 36)
+$btnStart.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnStart.FlatAppearance.BorderSize = 0
+$btnStart.BackColor = $btnBlue
+$btnStart.ForeColor = [System.Drawing.Color]::White
+$btnStart.Font = New-Object System.Drawing.Font('Segoe UI', 9.5, [System.Drawing.FontStyle]::Bold)
+$btnStart.Cursor = [System.Windows.Forms.Cursors]::Hand
+$btnStart.Add_MouseEnter({ if (-not $script:finishedOk) { $btnStart.BackColor = $btnBlueHover } })
+$btnStart.Add_MouseLeave({ if (-not $script:finishedOk) { $btnStart.BackColor = $btnBlue } })
+$form.Controls.Add($btnStart)
+
+$script:cancelRequested = $false
+$script:isRunning = $false
+$script:finishedOk = $false
+
+$setProgress = {
+  param([int]$pct, [string]$msg, $col)
+  $script:progressPct = $pct
+  if ($col) { $script:progressColor = $col }
+  $pctLbl.Text = "$pct%"
+  if ($msg) { $statusLbl.Text = $msg }
+  $progressBox.Invalidate()
+  [System.Windows.Forms.Application]::DoEvents()
+}
+
+$btnBrowse.Add_Click({
+  if ($script:isRunning) { return }
+  $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+  $dlg.Description = if ($modeName -eq 'install') {
+    "Chọn thư mục cài đặt gốc của game: $gameTitle"
+  } else {
+    "Chọn thư mục game cần gỡ bản Việt hóa: $gameTitle"
+  }
+  $dlg.ShowNewFolderButton = $false
+  if ($txtPath.Text -and (Test-Path -LiteralPath $txtPath.Text)) {
+    $dlg.SelectedPath = $txtPath.Text
+  }
+  if ($dlg.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) {
+    $txtPath.Text = $dlg.SelectedPath
+    $statusLbl.ForeColor = $textMuted
+    $statusLbl.Text = 'Thư mục hợp lệ. Sẵn sàng thực hiện.'
+  }
+  $dlg.Dispose()
+})
+
+$btnCancelUI.Add_Click({
+  if ($script:isRunning) {
+    $script:cancelRequested = $true
+    $statusLbl.Text = 'Đang dừng lại...'
+  } else {
+    $form.Close()
+  }
+})
+
+$btnStart.Add_Click({
+  if ($script:finishedOk) {
+    $form.Close()
+    return
+  }
+  if ($script:isRunning) { return }
+
+  $gameDir = $txtPath.Text.Trim().Trim([char]34)
+  if ([string]::IsNullOrWhiteSpace($gameDir) -or !(Test-Path -LiteralPath $gameDir -PathType Container)) {
+    $statusLbl.ForeColor = $accentRed
+    $statusLbl.Text = 'Đường dẫn thư mục game chưa hợp lệ hoặc không tồn tại.'
+    return
+  }
+
+  $script:isRunning = $true
+  $script:cancelRequested = $false
+  $btnBrowse.Enabled = $false
+  $txtPath.ReadOnly = $true
+  $btnStart.Enabled = $false
+  $statusLbl.ForeColor = $textMuted
+
+  try {
+    if ($modeName -eq 'install') {
+      $hasProxy = $false
+      foreach ($f in $manifest.files) {
+        if ($f.gameRelative -match '(^|[\\/])(version|dxgi)\.dll$') { $hasProxy = $true }
+      }
+      if ($hasProxy) {
+        & $setProgress 4 'Đang kiểm tra Anti-Cheat để bảo vệ tài khoản...' $btnBlue
+        $acFound = Get-ChildItem -LiteralPath $gameDir -Recurse -Depth 2 -ErrorAction SilentlyContinue | Where-Object {
+          $_.Name -match '^(EasyAntiCheat|BattlEye|Start_Protected_Game\.exe|vgc\.exe|GameGuard|mhyprot)'
+        } | Select-Object -First 1
+        if ($acFound) {
+          & $setProgress 0 "Bị chặn bởi Anti-Cheat ($($acFound.Name)) để tránh khóa tài khoản!" $accentRed
+          $statusLbl.ForeColor = $accentRed
+          $script:isRunning = $false
+          $btnBrowse.Enabled = $true
+          $txtPath.ReadOnly = $false
+          $btnStart.Enabled = $true
+          return
+        }
+      }
+
+      $backupRoot = Join-Path $gameDir '.hokavh_manual_backup'
+      $backupFilesDir = Join-Path $backupRoot 'files'
+      $receiptItems = @()
+      $totalFiles = [Math]::Max(1, $manifest.files.Count)
+      $idx = 0
+
+      foreach ($f in $manifest.files) {
+        if ($script:cancelRequested) { break }
+        $idx++
+        $pct = [Math]::Min(96, [int][Math]::Round(($idx * 94.0) / $totalFiles))
+        $rel = ($f.gameRelative -replace '/', '\')
+        $pkgRel = ($f.packageRelative -replace '/', '\')
+        $src = Join-Path $payloadDir $pkgRel
+        $dst = Join-Path $gameDir $rel
+
+        & $setProgress $pct "Đang cài ($idx/$totalFiles): $($f.gameRelative)" $btnBlue
+        if (!(Test-Path -LiteralPath $src)) { continue }
+
+        if ($f.mode -eq 'replace' -and (Test-Path -LiteralPath $dst)) {
+          $bk = Join-Path $backupFilesDir $rel
+          $bkParent = Split-Path -Parent $bk
+          if (!(Test-Path -LiteralPath $bkParent)) { New-Item -ItemType Directory -Force -Path $bkParent | Out-Null }
+          if (!(Test-Path -LiteralPath $bk)) { Copy-Item -LiteralPath $dst -Destination $bk -Force }
+        }
+
+        $dstParent = Split-Path -Parent $dst
+        if (!(Test-Path -LiteralPath $dstParent)) { New-Item -ItemType Directory -Force -Path $dstParent | Out-Null }
+        Copy-Item -LiteralPath $src -Destination $dst -Force
+        $receiptItems += [ordered]@{ gameRelative = $f.gameRelative; mode = $f.mode }
+      }
+
+      if ($script:cancelRequested) {
+        & $setProgress 0 'Đã huỷ cài đặt theo yêu cầu.' $accentRed
+        $statusLbl.ForeColor = $accentRed
+      } else {
+        $receipt = [ordered]@{
+          installedAt = (Get-Date).ToString('o')
+          packageId = $manifest.packageId
+          packageName = $manifest.packageName
+          backupFolderPath = $backupRoot
+          installedFiles = $receiptItems
+        }
+        $receiptPath = Join-Path $gameDir '.hokavh-installed.json'
+        ($receipt | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $receiptPath -Encoding UTF8
+        & $setProgress 100 "Hoàn tất! Đã cài $($receiptItems.Count) tệp Việt hóa (đã sao lưu file gốc)." $btnGreen
+        $statusLbl.ForeColor = [System.Drawing.Color]::FromArgb(74, 222, 128)
+        $script:finishedOk = $true
+        $btnStart.Text = 'Đóng'
+        $btnStart.BackColor = $btnGreen
+        $btnCancelUI.Visible = $false
+      }
+    } else {
+      $receiptPath = Join-Path $gameDir '.hokavh-installed.json'
+      if (!(Test-Path -LiteralPath $receiptPath)) {
+        & $setProgress 0 'Thư mục này chưa có dấu vết cài đặt từ HOKAVH.' $accentRed
+        $statusLbl.ForeColor = $accentRed
+        return
+      }
+
+      $receipt = Get-Content -LiteralPath $receiptPath -Raw -Encoding UTF8 | ConvertFrom-Json
+      $items = @($receipt.installedFiles)
+      $total = [Math]::Max(1, $items.Count)
+      $idx = 0
+      $count = 0
+
+      foreach ($item in $items) {
+        if ($script:cancelRequested) { break }
+        $idx++
+        $pct = [Math]::Min(92, [int][Math]::Round(($idx * 90.0) / $total))
+        $rel = ($item.gameRelative -replace '/', '\')
+        $target = Join-Path $gameDir $rel
+        & $setProgress $pct "Đang dọn ($idx/$total): $($item.gameRelative)" $btnBlue
+
+        if ($item.mode -eq 'add' -and (Test-Path -LiteralPath $target)) {
+          Remove-Item -LiteralPath $target -Force
+          $count++
+        } elseif ($item.mode -eq 'replace' -and $receipt.backupFolderPath) {
+          $bkFile = Join-Path (Join-Path $receipt.backupFolderPath 'files') $rel
+          if (Test-Path -LiteralPath $bkFile) {
+            Copy-Item -LiteralPath $bkFile -Destination $target -Force
+            $count++
+          }
+        }
+      }
+
+      $renpyTl = Join-Path $gameDir 'game\tl\vietnamese'
+      if (Test-Path -LiteralPath $renpyTl) {
+        $left = Get-ChildItem -LiteralPath $renpyTl -Recurse -File -ErrorAction SilentlyContinue
+        if (!$left) { Remove-Item -LiteralPath $renpyTl -Recurse -Force -ErrorAction SilentlyContinue }
+      }
+      Remove-Item -LiteralPath $receiptPath -Force -ErrorAction SilentlyContinue
+      if ($receipt.backupFolderPath -and ($receipt.backupFolderPath -like '*.hokavh_manual_backup') -and (Test-Path -LiteralPath $receipt.backupFolderPath)) {
+        Remove-Item -LiteralPath $receipt.backupFolderPath -Recurse -Force -ErrorAction SilentlyContinue
+      }
+
+      & $setProgress 100 "Đã gỡ sạch $count tệp Việt hóa. Game đã về nguyên bản!" $btnGreen
+      $statusLbl.ForeColor = [System.Drawing.Color]::FromArgb(74, 222, 128)
+      $script:finishedOk = $true
+      $btnStart.Text = 'Đóng'
+      $btnStart.BackColor = $btnGreen
+      $btnCancelUI.Visible = $false
+    }
+  } catch {
+    & $setProgress 0 "Lỗi: $($_.Exception.Message)" $accentRed
+    $statusLbl.ForeColor = $accentRed
+  } finally {
+    $script:isRunning = $false
+    $btnStart.Enabled = $true
+    if (-not $script:finishedOk) {
+      $btnBrowse.Enabled = $true
+      $txtPath.ReadOnly = $false
+    }
+  }
+})
+
+$form.Add_Shown({ $form.Activate() })
+[void]$form.ShowDialog()`;
 
   return [
     '@echo off',
-    'chcp 65001 >nul',
-    'title HOKAVH - Cai dat ban Viet hoa',
+    'setlocal',
     'set "HOKAVH_PKG_DIR=%~dp0"',
     'set "HOKAVH_ARG_DIR=%~1"',
-    `powershell -NoProfile -ExecutionPolicy Bypass -Command "${psScript}"`,
-    'echo.',
-    'pause',
+    'set "HOKAVH_BAT_PATH=%~f0"',
+    `start "" powershell -STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "$s = [Environment]::GetEnvironmentVariable('HOKAVH_BAT_PATH'); $m = '#' + 'HOKAVH_PS_START\\r?\\n'; $c = ((Get-Content -LiteralPath $s -Raw -Encoding UTF8) -split $m, 2)[1]; & ([scriptblock]::Create($c))"`,
+    'exit /b',
+    '#HOKAVH_PS_START',
+    psScript,
     '',
   ].join('\r\n');
 }
 
-function buildUninstallBatchScript(): string {
-  const psScript = [
-    "$ErrorActionPreference = 'Stop'",
-    "$pkg = ([Environment]::GetEnvironmentVariable('HOKAVH_PKG_DIR')).TrimEnd('\\')",
-    "$argGame = ([Environment]::GetEnvironmentVariable('HOKAVH_ARG_DIR')).Trim([char]34)",
-    '$gameDir = $argGame',
-    "if ([string]::IsNullOrWhiteSpace($gameDir) -and (Test-Path -LiteralPath (Join-Path $pkg '.hokavh-installed.json'))) { $gameDir = $pkg }",
-    "if ([string]::IsNullOrWhiteSpace($gameDir) -or !(Test-Path -LiteralPath $gameDir)) {",
-    '  try {',
-    '    Add-Type -AssemblyName System.Windows.Forms',
-    '    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog',
-    "    $dlg.Description = 'Chon thu muc cai dat game can GO ban Viet hoa'",
-    '    $dlg.ShowNewFolderButton = $false',
-    "    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $gameDir = $dlg.SelectedPath }",
-    '  } catch {}',
-    '}',
-    "if ([string]::IsNullOrWhiteSpace($gameDir)) { $gameDir = Read-Host 'Nhap duong dan thu muc cai dat game' }",
-    "$receiptPath = Join-Path $gameDir '.hokavh-installed.json'",
-    "if (!(Test-Path -LiteralPath $receiptPath)) { Write-Host '[THONG BAO] Thu muc nay chua co dau vet cai dat tu HOKAVH (.hokavh-installed.json).' -ForegroundColor Yellow; exit 0 }",
-    '$receipt = Get-Content -LiteralPath $receiptPath -Raw -Encoding UTF8 | ConvertFrom-Json',
-    '$count = 0',
-    'foreach ($item in $receipt.installedFiles) {',
-    "  $rel = ($item.gameRelative -replace '/', '\\')",
-    '  $target = Join-Path $gameDir $rel',
-    "  if ($item.mode -eq 'add' -and (Test-Path -LiteralPath $target)) { Remove-Item -LiteralPath $target -Force; $count++ }",
-    '}',
-    "if ($receipt.backupFolderPath -and (Test-Path -LiteralPath (Join-Path $receipt.backupFolderPath 'files'))) {",
-    "  $bkRoot = Join-Path $receipt.backupFolderPath 'files'",
-    '  foreach ($item in $receipt.installedFiles) {',
-    "    if ($item.mode -eq 'replace') {",
-    "      $rel = ($item.gameRelative -replace '/', '\\')",
-    '      $bkFile = Join-Path $bkRoot $rel',
-    '      $target = Join-Path $gameDir $rel',
-    '      if (Test-Path -LiteralPath $bkFile) { Copy-Item -LiteralPath $bkFile -Destination $target -Force; $count++ }',
-    '    }',
-    '  }',
-    '}',
-    "$renpyTl = Join-Path $gameDir 'game\\tl\\vietnamese'",
-    'if (Test-Path -LiteralPath $renpyTl) {',
-    "  $left = Get-ChildItem -LiteralPath $renpyTl -Recurse -File -ErrorAction SilentlyContinue",
-    '  if (!$left) { Remove-Item -LiteralPath $renpyTl -Recurse -Force -ErrorAction SilentlyContinue }',
-    '}',
-    'Remove-Item -LiteralPath $receiptPath -Force -ErrorAction SilentlyContinue',
-    "if ($receipt.backupFolderPath -and ($receipt.backupFolderPath -like '*.hokavh_manual_backup') -and (Test-Path -LiteralPath $receipt.backupFolderPath)) { Remove-Item -LiteralPath $receipt.backupFolderPath -Recurse -Force -ErrorAction SilentlyContinue }",
-    "Write-Host ('[THANH CONG] Da go sach ' + $count + ' tep Viet hoa. Game da ve nguyen ban de choi Multiplayer!') -ForegroundColor Green",
-  ].join('; ');
+export function buildInstallBatchScript(): string {
+  return buildShareBatchGuiScript('install');
+}
 
-  return [
-    '@echo off',
-    'chcp 65001 >nul',
-    'title HOKAVH - Go ban Viet hoa',
-    'set "HOKAVH_PKG_DIR=%~dp0"',
-    'set "HOKAVH_ARG_DIR=%~1"',
-    `powershell -NoProfile -ExecutionPolicy Bypass -Command "${psScript}"`,
-    'echo.',
-    'pause',
-    '',
-  ].join('\r\n');
+export function buildUninstallBatchScript(): string {
+  return buildShareBatchGuiScript('uninstall');
 }
 
 async function copyRecursive(srcDir: string, destDir: string): Promise<void> {

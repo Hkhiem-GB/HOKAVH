@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { promisify } from 'node:util';
 import { deflateSync } from 'node:zlib';
 import {
   extractElectronAsarEntry,
@@ -20,6 +22,10 @@ import {
   scanUnityMonoBehaviourStrings,
 } from '../electron/services/unity-assets';
 import { buildSystemPrompt } from '../electron/services/ai-prompt-builder';
+import {
+  buildInstallBatchScript,
+  buildUninstallBatchScript,
+} from '../electron/services/package-share';
 import { resolveVietnameseLanguageName } from '../src/utils/language-names';
 
 const pad4 = (n: number): number => (n + 3) & ~3;
@@ -590,6 +596,44 @@ test('buildLocalizationPackage does not append HOKAVH credits to settings or tit
     assert.equal(patchedJson.settings.title, 'Cài đặt âm thanh');
     assert.equal(patchedJson.settings.system, 'Tùy chọn hệ thống');
     assert.equal(patchedJson.main.copyright, 'Bản quyền 2026 Studio');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('share zip install and uninstall WinForms modal batch scripts extract cleanly and pass PowerShell parser', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hokavh-bat-gui-'));
+  try {
+    const execFileAsync = promisify(execFile);
+    const installBat = buildInstallBatchScript();
+    const uninstallBat = buildUninstallBatchScript();
+
+    const installPath = join(dir, 'Cai_Viet_Hoa.bat');
+    const uninstallPath = join(dir, 'Go_Viet_Hoa.bat');
+    await writeFile(installPath, installBat, 'utf8');
+    await writeFile(uninstallPath, uninstallBat, 'utf8');
+
+    for (const [label, p] of [
+      ['Cai_Viet_Hoa.bat', installPath],
+      ['Go_Viet_Hoa.bat', uninstallPath],
+    ] as const) {
+      const verifyPs = [
+        `$raw = Get-Content -LiteralPath '${p.replace(/'/g, "''")}' -Raw -Encoding UTF8`,
+        "$m = '#' + 'HOKAVH_PS_START\\r?\\n'",
+        '$parts = $raw -split $m, 2',
+        'if ($parts.Count -ne 2 -or [string]::IsNullOrWhiteSpace($parts[1])) { throw "Split failed" }',
+        '$errors = $null',
+        '$null = [System.Management.Automation.Language.Parser]::ParseInput($parts[1], [ref]$null, [ref]$errors)',
+        'if ($errors -and $errors.Count -gt 0) { throw ($errors[0].Message) }',
+        'Write-Output "OK"',
+      ].join('; ');
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(verifyPs, 'utf16le').toString('base64')],
+        { windowsHide: true },
+      );
+      assert.equal(stdout.trim(), 'OK', `${label} should parse cleanly in PowerShell`);
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
